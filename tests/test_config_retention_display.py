@@ -2,11 +2,12 @@
 """Test that data retention settings are displayed on the config page."""
 
 import pytest
-import sqlite3
 import tempfile
 import os
 import yaml
 from pathlib import Path
+
+from nrod_railhub.database import RailDB
 
 
 def test_config_page_shows_retention_settings():
@@ -25,6 +26,7 @@ def test_config_page_shows_retention_settings():
             'password': 'testpass',
             'retain-trust-days': 30,
             'retain-vstp-days': 60,
+            'retain_sclass_observations_days': 12,
             'retention-interval': 3600,
             'retention-batch-size': 1000,
         }
@@ -33,21 +35,7 @@ def test_config_page_shows_retention_settings():
     
     try:
         # Set up minimal test database
-        conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE td_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE trust_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE vstp_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE td_berth_events (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE td_signal_events (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE toc_reference (toc_code TEXT, toc_name TEXT)")
-        conn.execute("CREATE TABLE mapper_config (key TEXT PRIMARY KEY, value INTEGER, updated_at_utc TEXT)")
-        conn.execute("INSERT INTO mapper_config VALUES ('pre_ms', 1000, '2024-01-01T00:00:00Z')")
-        conn.execute("INSERT INTO mapper_config VALUES ('post_ms', 5000, '2024-01-01T00:00:00Z')")
-        conn.execute("INSERT INTO mapper_config VALUES ('tau_ms', 2500, '2024-01-01T00:00:00Z')")
-        conn.execute("CREATE TABLE berth_signal_observations (td_area TEXT)")
-        conn.execute("CREATE TABLE berth_signal_scores (td_area TEXT)")
-        conn.commit()
-        conn.close()
+        RailDB(db_path).close()
         
         # Create Flask app and test client
         app_holder = {}
@@ -91,6 +79,8 @@ def test_config_page_shows_retention_settings():
         # Verify field names for form submission
         assert 'name="retain_trust_days"' in result or "name='retain_trust_days'" in result
         assert 'name="retain_vstp_days"' in result or "name='retain_vstp_days'" in result
+        assert 'name=\'retain_sclass_observations_days\' value="12"' in result
+        assert "name='retention_max_rows' value=\"200000\"" in result
         assert 'name="retention_interval"' in result or "name='retention_interval'" in result
         assert 'name="retention_batch_size"' in result or "name='retention_batch_size'" in result
                 
@@ -113,27 +103,14 @@ def test_config_page_saves_retention_settings():
     
     # Create a temporary config file
     with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
-        config_data = {'user': 'test@example.com'}
+        config_data = {'user': 'test@example.com', 'retain_trust_days': 11,
+                       'retain_sclass_observations_days': 13}
         yaml.dump(config_data, f)
         config_path = f.name
     
     try:
         # Set up minimal test database
-        conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE td_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE trust_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE vstp_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE td_berth_events (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE td_signal_events (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE toc_reference (toc_code TEXT, toc_name TEXT)")
-        conn.execute("CREATE TABLE mapper_config (key TEXT PRIMARY KEY, value INTEGER, updated_at_utc TEXT)")
-        conn.execute("INSERT INTO mapper_config VALUES ('pre_ms', 1000, '2024-01-01T00:00:00Z')")
-        conn.execute("INSERT INTO mapper_config VALUES ('post_ms', 5000, '2024-01-01T00:00:00Z')")
-        conn.execute("INSERT INTO mapper_config VALUES ('tau_ms', 2500, '2024-01-01T00:00:00Z')")
-        conn.execute("CREATE TABLE berth_signal_observations (td_area TEXT)")
-        conn.execute("CREATE TABLE berth_signal_scores (td_area TEXT)")
-        conn.commit()
-        conn.close()
+        RailDB(db_path).close()
         
         # Create Flask app and test client
         app_holder = {}
@@ -165,6 +142,13 @@ def test_config_page_saves_retention_settings():
             'vhost': 'publicdatafeeds.networkrail.co.uk',
             'retain_trust_days': '45',
             'retain_vstp_days': '90',
+            'retain_cif_days': '2',
+            'retain_td_berth_days': '0',
+            'retain_td_signal_days': '14',
+            'retain_sclass_observations_days': '7',
+            'retain_mapper_observations_days': '21',
+            'retain_visualisation_days': '28',
+            'retention_max_rows': '1234',
             'retention_interval': '7200',
             'retention_batch_size': '2000',
             'width': '96',
@@ -191,12 +175,38 @@ def test_config_page_saves_retention_settings():
         # Verify retention settings were saved
         assert saved_config['retain-trust-days'] == 45, "TRUST retention should be saved as 45"
         assert saved_config['retain-vstp-days'] == 90, "VSTP retention should be saved as 90"
+        assert saved_config['retain-cif-days'] == 2
+        assert saved_config['retain-td-berth-days'] == 0
+        assert saved_config['retain-sclass-observations-days'] == 7
+        assert saved_config['retention-max-rows'] == 1234
+        assert 'retain_trust_days' not in saved_config
+        assert 'retain_sclass_observations_days' not in saved_config
         assert saved_config['retention-interval'] == 7200, "Retention interval should be saved as 7200"
         assert saved_config['retention-batch-size'] == 2000, "Batch size should be saved as 2000"
         
         # Verify success message in response
         result = response.data.decode('utf-8')
         assert "Configuration saved successfully" in result or "✓" in result
+
+        settings = client.get('/settings').data.decode('utf-8')
+        assert "name='retain_sclass_observations_days'" in settings
+        assert "value='7'" in settings
+        assert "TRUST messages and VSTP schedules only" in settings
+        response = client.post('/settings', data={
+            'action': 'save', 'retain_trust_days': '45', 'retain_vstp_days': '90',
+            'retain_sclass_observations_days': '0', 'retention_max_rows': '50',
+        })
+        assert response.status_code == 200
+        with open(config_path) as f:
+            updated_config = yaml.safe_load(f)
+        assert updated_config['retain-sclass-observations-days'] == 0
+        assert updated_config['retention-max-rows'] == 50
+        response = client.post('/config', data={
+            'action': 'save_config', 'retain_td_berth_days': '-1',
+        })
+        assert response.status_code == 400
+        with open(config_path) as f:
+            assert yaml.safe_load(f) == updated_config
                 
     finally:
         if os.path.exists(db_path):
@@ -222,21 +232,7 @@ def test_config_page_shows_empty_retention_when_not_set():
     
     try:
         # Set up minimal test database
-        conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE td_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE trust_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE vstp_state (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE td_berth_events (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE td_signal_events (id INTEGER PRIMARY KEY)")
-        conn.execute("CREATE TABLE toc_reference (toc_code TEXT, toc_name TEXT)")
-        conn.execute("CREATE TABLE mapper_config (key TEXT PRIMARY KEY, value INTEGER, updated_at_utc TEXT)")
-        conn.execute("INSERT INTO mapper_config VALUES ('pre_ms', 1000, '2024-01-01T00:00:00Z')")
-        conn.execute("INSERT INTO mapper_config VALUES ('post_ms', 5000, '2024-01-01T00:00:00Z')")
-        conn.execute("INSERT INTO mapper_config VALUES ('tau_ms', 2500, '2024-01-01T00:00:00Z')")
-        conn.execute("CREATE TABLE berth_signal_observations (td_area TEXT)")
-        conn.execute("CREATE TABLE berth_signal_scores (td_area TEXT)")
-        conn.commit()
-        conn.close()
+        RailDB(db_path).close()
         
         # Create Flask app and test client
         app_holder = {}

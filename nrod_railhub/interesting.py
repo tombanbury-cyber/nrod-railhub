@@ -25,12 +25,24 @@ def classify_train_operation(
             "operation_evidence": evidence,
         }
 
+    evidence = f"CIF category {category}"
     if category in {"EE", "EL", "ES"}:
-        return result("ECS", "CIF train category", "high", f"CIF category {category}")
-    if category.startswith(("H", "J")):
-        return result("Freight", "CIF train category", "high", f"CIF category {category}")
+        return result("ECS", "CIF train category", "high", evidence)
+    if category in {"BR", "BS"}:
+        return result("Bus", "CIF train category", "high", evidence)
+    if category == "SS":
+        return result("Ship", "CIF train category", "high", evidence)
+    if category in {"JJ", "PM", "PP", "PV"}:
+        return result("Parcels / postal", "CIF train category", "high", evidence)
+    if category in {"ZB", "ZZ"}:
+        return result("Light locomotive", "CIF train category", "high", evidence)
+    # Railfreight Distribution (H*, J*) and Trainload Freight (A0, B*, E0) categories.
+    if category.startswith(("H", "J", "B")) or category in {"A0", "E0"}:
+        return result("Freight", "CIF train category", "high", evidence)
+    if category.startswith("D"):
+        return result("Departmental / engineering", "CIF train category", "high", evidence)
     if category.startswith("X") or category in {"OL", "OO", "OS", "OU", "OW"}:
-        return result("Passenger", "CIF train category", "high", f"CIF category {category}")
+        return result("Passenger", "CIF train category", "high", evidence)
 
     searchable = " ".join((category, service_code, (power_type or "").strip().upper()))
     if "RHTT" in searchable:

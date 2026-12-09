@@ -13,7 +13,12 @@ from nrod_railhub.interesting import classify_train_operation
     [
         ("EE", "ECS"),
         ("H1", "Freight"),
+        ("B4", "Freight"),
         ("OL", "Passenger"),
+        ("BR", "Bus"),
+        ("JJ", "Parcels / postal"),
+        ("ZZ", "Light locomotive"),
+        ("DD", "Departmental / engineering"),
     ],
 )
 def test_cif_category_classification_is_high_confidence(category, expected):

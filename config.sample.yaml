@@ -11,6 +11,10 @@
 user: your_email@example.com
 password: your_password_here
 
+# Optional Realtime Trains access token for dashboard location lookups.
+# Keep this file private; NROD_RAILHUB_RTT_TOKEN overrides this value.
+# rtt_token: "your_rtt_access_token"
+
 # ============================================================================
 # STOMP Connection Settings
 # ============================================================================
@@ -38,6 +42,10 @@ vhost: publicdatafeeds.networkrail.co.uk
 # When specified, downloads and processes schedules only for these TOCs
 # This uses per-TOC downloads which are much smaller than the full CIF dataset
 # Example: ["SE", "GW"] for Southeastern and Great Western Railway
+# Only TOCs with a business code have a per-TOC feed. Any other code (freight such as DB/GB/FR,
+# NR, TT, XX, ZZ, ...) triggers a background import of the all-TOC file (schedule_cache,
+# ~300MB gzipped) into the database; a database (db_path / db_url) is required for this.
+# Imported schedules are matched per headcode on demand, so they are not held in memory.
 # If not specified, schedule downloads are disabled
 # toc_filter: []
 
@@ -133,7 +141,7 @@ enable_mapper: true
 
 # Save raw JSON messages to database (enabled by default)
 # Disabling this reduces database size but loses original message data
-save_raw_json: true
+save_raw_json: false
 
 # ============================================================================
 # Data Retention Settings
@@ -141,20 +149,30 @@ save_raw_json: true
 # Automatic cleanup of old data from the database
 
 # Days to retain TRUST messages (set to null to disable cleanup)
-# retain_trust_days: 7
+retain_trust_days: 28
 
 # Days to retain VSTP schedules (set to null to disable cleanup)
-# retain_vstp_days: 7
+retain_vstp_days: 28
 
 # Days to retain CIF schedules from TOC downloads (set to null to disable cleanup)
 # CIF schedules are typically re-downloaded daily when toc_filter is configured
-# retain_cif_days: 2
+retain_cif_days: 2
+
+# Historical data defaults to 28 days. Set an individual value to 0 to disable it.
+retain_td_berth_days: 28
+retain_td_signal_days: 28
+retain_sclass_observations_days: 28
+retain_mapper_observations_days: 28
+retain_visualisation_days: 28
 
 # Seconds between retention checks (default: 3600 = 1 hour)
 # retention_interval: 3600
 
 # Number of records to delete per batch (default: 1000)
 # retention_batch_size: 1000
+
+# Maximum rows (schedule headers for CIF/VSTP) deleted per category per check
+# retention_max_rows: 200000
 
 # ============================================================================
 # Visualisation service (python3 -m app.visualisation.app)

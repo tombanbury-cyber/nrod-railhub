@@ -6,8 +6,10 @@ from __future__ import annotations
 import gzip
 import json
 import pathlib
+import re
 import datetime
 import threading
+import time
 from datetime import timezone
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -16,11 +18,15 @@ from .models import (
     utc_now_iso, utc_now_ms, hhmmss_to_hhmm, local_hhmm, clip, ms_to_iso_utc, safe_int
 )
 from .schedule_matching import (
+    UK_TZ,
     planned_datetime,
     resolve_ranked_candidates,
     schedule_runs_on,
     select_active_schedule_versions,
+    service_date_from_train_id,
     stp_precedence,
+    uk_date_from_ms,
+    uk_today,
 )
 from .resolvers import LocationResolver, SmartResolver, TOCResolver
 from .logging_config import get_logger
@@ -41,8 +47,6 @@ TD_AREA_REGIONS = {
             "FOLKESTONE", "BROADSTAIRS", "ROCHESTER", "STROOD",
             "RAINHAM", "GRAVESEND", "EBBSFLEET", "DARTFORD"
         ],
-        "allow_london_routes": True,
-        "london_keywords": ["LONDON", "VICTORIA", "CHARING", "ST PANCRAS", "KINGS CROSS"]
     }
 }
 
@@ -79,6 +83,12 @@ class HumanView:
         self.trust_by_area_headcode: Dict[Tuple[str, str], TrustState] = {}
         self.td_allowed_tocs_cache: Dict[str, set[str]] = {}
         self.td_allowed_tocs_cache_lock = threading.Lock()
+
+        # Optional RailDB used to pull persisted CIF schedules per headcode on first sight
+        self.schedule_db: Optional[Any] = None
+        self.schedule_db_refresh_s = 900.0
+        self._db_headcode_loaded_at: Dict[str, float] = {}
+        self._db_load_lock = threading.Lock()
 
     @staticmethod
     def _normalize_tiploc(tiploc: str) -> str:
@@ -149,9 +159,6 @@ class HumanView:
         if td_area in TD_AREA_REGIONS and self.resolver:
             area_config = TD_AREA_REGIONS[td_area]
             keywords = area_config.get('keywords', [])
-            allow_london = area_config.get('allow_london_routes', False)
-            london_keywords = area_config.get('london_keywords', [])
-            
             locations = getattr(schedule, 'locations', []) or []
             if locations:
                 # Check each location's station name against keywords
@@ -165,11 +172,6 @@ class HumanView:
                             for keyword in keywords:
                                 if keyword in station_upper:
                                     return True
-                            # Check for London keywords if allowed
-                            if allow_london:
-                                for keyword in london_keywords:
-                                    if keyword in station_upper:
-                                        return True
                 # No keyword match found - reject schedule
                 return False
         
@@ -209,9 +211,26 @@ class HumanView:
         ]
         return select_active_schedule_versions(candidates)
 
+    def _ensure_headcode_loaded(self, headcode: str) -> None:
+        """Lazily index persisted CIF schedules for a headcode (re-checked every refresh interval)."""
+        if self.schedule_db is None or not headcode:
+            return
+        now = time.monotonic()
+        with self._db_load_lock:
+            last = self._db_headcode_loaded_at.get(headcode)
+            if last is not None and now - last < self.schedule_db_refresh_s:
+                return
+            self._db_headcode_loaded_at[headcode] = now
+        try:
+            self.load_schedules_from_db(self.schedule_db, headcode_filter=headcode, quiet=True)
+            self.load_vstp_from_db(self.schedule_db, headcode_filter=headcode, quiet=True)
+        except Exception as e:
+            logger.warning(f"SCHEDULE: failed to load persisted schedules for headcode {headcode}: {e!r}")
+
     def _headcode_schedules(
         self, headcode: str, service_date: Optional[datetime.date]
     ) -> tuple[List[Any], List[Any]]:
+        self._ensure_headcode_loaded(headcode)
         vstp = self._active_schedules(self.vstp_by_headcode.get(headcode, []), service_date)
         itps = self._active_schedules(self.sched_by_headcode.get(headcode, []), service_date)
         vstp_uids = {getattr(schedule, "uid", "") for schedule in vstp}
@@ -287,9 +306,7 @@ class HumanView:
 
         td_time = td.last_time_ms if td and td.last_time_ms else None
         if td_time:
-            td_date = datetime.datetime.fromtimestamp(
-                td_time / 1000, tz=timezone.utc
-            ).date()
+            td_date = uk_date_from_ms(td_time)
             same_day = []
             undated = []
             for state in candidates:
@@ -300,7 +317,7 @@ class HumanView:
                 except (TypeError, ValueError):
                     undated.append(state)
                     continue
-                if trust_dt.date() == td_date:
+                if trust_dt.astimezone(UK_TZ).date() == td_date:
                     same_day.append(state)
             candidates = same_day or undated
 
@@ -358,17 +375,21 @@ class HumanView:
                     allowed_tocs = set(allowed_tocs)
         
         td = self.td_by_headcode.get((td_area or "", (headcode or "").strip()))
+        self._ensure_headcode_loaded((headcode or "").strip())
         service_date = None
         if td and td.last_time_ms:
             try:
-                service_date = datetime.datetime.fromtimestamp(
-                    td.last_time_ms / 1000, tz=timezone.utc
-                ).date()
+                service_date = uk_date_from_ms(td.last_time_ms)
             except (OverflowError, OSError, ValueError):
                 service_date = None
 
+        observation_date = service_date
         ts_area = self.trust_by_area_headcode.get((td_area, headcode))
         uid_trust = self._trust_for_td(td_area, headcode, td)
+        if uid_trust and service_date:
+            # Days-run and validity apply to the activation date, which differs from the
+            # observation date for trains running across midnight.
+            service_date = service_date_from_train_id(uid_trust.train_id, service_date) or service_date
         trust_area_match = bool(ts_area)
         if uid_trust and td_area and uid_trust.last_location and self.smart:
             trust_area_match = self._area_from_stanox(uid_trust.last_location) == td_area
@@ -384,7 +405,7 @@ class HumanView:
                 if getattr(schedule, "uid", "") == uid
             )
             uid_itps = [
-                schedule for (key_uid, _), schedule in self.sched_by_uid_date.items()
+                schedule for (key_uid, _), schedule in list(self.sched_by_uid_date.items())
                 if key_uid == uid
             ]
             uid_itps.extend(
@@ -401,15 +422,29 @@ class HumanView:
                 if not getattr(schedule, "signalling_id", "")
                 or getattr(schedule, "signalling_id", "") == headcode
             ]
-            uid_match = resolve_ranked_candidates(
-                uid_schedules,
-                rank=lambda schedule: (
-                    -stp_precedence(schedule),
-                    str(getattr(schedule, "start_date", "") or ""),
-                ),
-                identity=self._schedule_identity,
-            )
-            if uid_match.status == "matched" and uid_match.candidate is not None:
+            # A reused headcode can associate TRUST with a different run. Do not
+            # let that UID override the available TD area/route checks.
+            if td and uid_schedules:
+                compatible = [
+                    schedule for schedule in uid_schedules
+                    if self._schedule_passes_through_area(schedule, td_area, td)
+                ]
+                if not compatible:
+                    uid_trust = None
+                    service_date = observation_date
+                uid_schedules = compatible
+            if not uid_trust:
+                uid_match = None
+            else:
+                uid_match = resolve_ranked_candidates(
+                    uid_schedules,
+                    rank=lambda schedule: (
+                        -stp_precedence(schedule),
+                        str(getattr(schedule, "start_date", "") or ""),
+                    ),
+                    identity=self._schedule_identity,
+                )
+            if uid_match and uid_match.status == "matched" and uid_match.candidate is not None:
                 schedule = uid_match.candidate
                 source = "VSTP" if schedule in uid_vstp else "SCHEDULE"
                 prefix = "matched via" if source == "VSTP" else "matched timetable via"
@@ -427,28 +462,31 @@ class HumanView:
                 if trace:
                     logger.debug(f"TRACE MATCH headcode={headcode} td_area={td_area} reason={reason}")
                 return schedule, reason, info
-            status = uid_match.status
-            reason = (
-                f"ambiguous schedules for TRUST train_uid {uid}"
-                if status == "ambiguous"
-                else f"no active schedule for TRUST train_uid {uid}"
-            )
-            info = {
-                "status": status,
-                "source": "TRUST",
-                "uid": uid,
-                "service_date": service_date.isoformat() if service_date else "",
-                "trust_train_id": uid_trust.train_id,
-                "candidate_uids": sorted({
-                    str(getattr(candidate, "uid", "") or "?")
-                    for candidate in uid_match.alternatives
-                }),
-                "evidence": ["TRUST train_id", "TRUST train_uid", "service date"],
-                "confidence": "unresolved" if status == "ambiguous" else "none",
-            }
-            if trace:
-                logger.debug(f"TRACE MATCH headcode={headcode} td_area={td_area} reason={reason}")
-            return None, reason, info
+            if uid_match is None:
+                logger.debug("Ignoring TRUST UID %s: route did not pass TD area %s checks", uid, td_area)
+            else:
+                status = uid_match.status
+                reason = (
+                    f"ambiguous schedules for TRUST train_uid {uid}"
+                    if status == "ambiguous"
+                    else f"no active schedule for TRUST train_uid {uid}"
+                )
+                info = {
+                    "status": status,
+                    "source": "TRUST",
+                    "uid": uid,
+                    "service_date": service_date.isoformat() if service_date else "",
+                    "trust_train_id": uid_trust.train_id,
+                    "candidate_uids": sorted({
+                        str(getattr(candidate, "uid", "") or "?")
+                        for candidate in uid_match.alternatives
+                    }),
+                    "evidence": ["TRUST train_id", "TRUST train_uid", "service date"],
+                    "confidence": "unresolved" if status == "ambiguous" else "none",
+                }
+                if trace:
+                    logger.debug(f"TRACE MATCH headcode={headcode} td_area={td_area} reason={reason}")
+                return None, reason, info
 
         # 1) TRUST -> train_uid -> lookup (fallback to global if no area match)
         ts = uid_trust
@@ -789,33 +827,27 @@ class HumanView:
             raise FileNotFoundError(str(path))
 
         if not service_date:
-            service_date = datetime.now(timezone.utc).date().isoformat()
+            service_date = uk_today().isoformat()
 
         svc_dt = datetime.date.fromisoformat(service_date)
-        dow = svc_dt.weekday()  # Mon=0
         
         # Clear existing TIPLOC index to avoid stale entries
         self.schedules_by_tiploc.clear()
 
         def valid_on(rec: Dict[str, Any]) -> bool:
+            # Keep every schedule that has not ended: the service date and weekday are
+            # applied per observation at match time (schedule_runs_on), so filtering on
+            # the startup day here would hide e.g. Saturday-only trains after a weekday start.
             sd = (rec.get("schedule_start_date") or "").strip()
             ed = (rec.get("schedule_end_date") or "").strip()
             if not sd or not ed:
                 return False
             try:
-                sdd = datetime.date.fromisoformat(sd)
+                datetime.date.fromisoformat(sd)
                 edd = datetime.date.fromisoformat(ed)
             except Exception:
                 return False
-            if svc_dt < sdd or svc_dt > edd:
-                return False
-            days = (rec.get("schedule_days_runs") or "").strip()
-            if len(days) == 7 and all(c in "01" for c in days):
-                try:
-                    return days[dow] == "1"
-                except Exception:
-                    return True
-            return True
+            return svc_dt <= edd
 
         def pick_time(loc: Dict[str, Any], kind: str) -> str:
             # kind: "arr" or "dep"
@@ -894,33 +926,123 @@ class HumanView:
                 )
 
                 # Store all schedules with this headcode (multiple services may share the same headcode)
-                if signalling_id:
-                    if signalling_id not in self.sched_by_headcode:
-                        self.sched_by_headcode[signalling_id] = []
-                    self.sched_by_headcode[signalling_id].append(itps)
-
-                if uid and itps.start_date:
-                    key = (uid, itps.start_date)
-                    cur2 = self.sched_by_uid_date.get(key)
-                    if not cur2 or (itps.stp_indicator and cur2.stp_indicator and itps.stp_indicator < cur2.stp_indicator):
-                        self.sched_by_uid_date[key] = itps
-
-                # Build TIPLOC index: for each location in the schedule, add an entry
-                for stop_idx, loc_tuple in enumerate(itps.locations):
-                    tiploc = self._normalize_tiploc(loc_tuple[0])
-                    if not tiploc:
-                        continue
-                    # Use departure or arrival time as planned_hhmm
-                    planned_hhmm = loc_tuple[2] or loc_tuple[1]  # dep or arr
-                    if tiploc not in self.schedules_by_tiploc:
-                        self.schedules_by_tiploc[tiploc] = []
-                    # Add entry: (schedule_object, stop_index, planned_hhmm)
-                    self.schedules_by_tiploc[tiploc].append((itps, stop_idx, planned_hhmm))
+                self._index_itps_schedule(itps)
 
                 kept += 1
 
         if not quiet:
             logger.info(f"SCHEDULE: loaded {kept} records (scanned {scanned} JSON lines) for {service_date}")
+
+    def _index_itps_schedule(self, itps: ItpsSchedule) -> None:
+        """Add a schedule to the headcode, UID/date and TIPLOC lookup indices."""
+        # Store all schedules with this headcode (multiple services may share the same headcode)
+        if itps.signalling_id:
+            self.sched_by_headcode.setdefault(itps.signalling_id, []).append(itps)
+
+        if itps.uid and itps.start_date:
+            key = (itps.uid, itps.start_date)
+            current = self.sched_by_uid_date.get(key)
+            if not current or (
+                itps.stp_indicator and current.stp_indicator and itps.stp_indicator < current.stp_indicator
+            ):
+                self.sched_by_uid_date[key] = itps
+
+        # Build TIPLOC index: for each location in the schedule, add an entry
+        for stop_idx, loc_tuple in enumerate(itps.locations):
+            tiploc = self._normalize_tiploc(loc_tuple[0])
+            if not tiploc:
+                continue
+            planned_hhmm = loc_tuple[2] or loc_tuple[1]  # dep or arr
+            self.schedules_by_tiploc.setdefault(tiploc, []).append((itps, stop_idx, planned_hhmm))
+
+    def load_schedules_from_db(
+        self,
+        db: Any,
+        *,
+        service_date: Optional[str] = None,
+        headcode_filter: Optional[str] = None,
+        uid_filter: Optional[str] = None,
+        quiet: bool = False,
+    ) -> int:
+        """Index persisted CIF schedules that are not already loaded; return how many were added.
+
+        This keeps timetable enrichment working when no schedule download ran for this
+        process (for example no TOC filter, or a failed download) but cif_schedules was
+        populated by an earlier run.
+        """
+        if not service_date:
+            service_date = uk_today().isoformat()
+
+        known_source = (
+            self.sched_by_headcode.get(headcode_filter, [])
+            if headcode_filter
+            else [s for schedules in self.sched_by_headcode.values() for s in schedules]
+        )
+        known = {(s.uid, s.start_date, s.stp_indicator or "P") for s in known_source}
+
+        def pick(*values: Optional[str]) -> str:
+            for value in values:
+                converted = hhmmss_to_hhmm(value or "")
+                if converted:
+                    return converted
+            return ""
+
+        added = 0
+        for rec in db.load_cif_schedules_for_matching(
+            service_date, headcode=headcode_filter, uid=uid_filter
+        ):
+            stp = rec["stp_indicator"] or "P"
+            if (rec["uid"], rec["start_date"], stp) in known:
+                continue
+            locations = [
+                (
+                    loc["tiploc"],
+                    pick(loc["public_arrival"], loc["arrival"], loc["pass"]),
+                    pick(loc["public_departure"], loc["departure"], loc["pass"]),
+                )
+                for loc in rec["locations"]
+                if loc["tiploc"]
+            ]
+            if not locations:
+                continue
+            self._index_itps_schedule(ItpsSchedule(
+                uid=rec["uid"],
+                signalling_id=rec["signalling_id"],
+                train_category=rec["train_category"],
+                power_type=rec["power_type"],
+                train_service_code=rec["train_service_code"],
+                start_date=rec["start_date"],
+                end_date=rec["end_date"],
+                days_run=rec["days_run"],
+                stp_indicator=stp,
+                locations=locations,
+            ))
+            added += 1
+
+        if not quiet:
+            logger.info(f"SCHEDULE: indexed {added} persisted CIF schedules for {service_date}")
+        return added
+
+    @staticmethod
+    def vstp_withdrawal(msg: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+        """Return (uid, start_date) when a VSTP message deletes or cancels a schedule, else None."""
+        root = msg.get("VSTPCIFMsgV1") or msg.get("VSTPCIFMsgV1_1") or msg.get("VSTPCIFMsgV1_0")
+        if not isinstance(root, dict):
+            return None
+        sched = root.get("schedule")
+        if not isinstance(sched, dict):
+            return None
+
+        def field(name: str) -> str:
+            return (sched.get(name) or root.get(name) or "").strip()
+
+        if field("transaction_type").lower() == "delete":
+            return field("CIF_train_uid"), field("schedule_start_date")
+        # A cancellation carries no schedule body; an STP "C" that still has segments is a
+        # full schedule and must keep matching.
+        if field("CIF_stp_indicator").upper() == "C" and not sched.get("schedule_segment"):
+            return field("CIF_train_uid"), field("schedule_start_date")
+        return None
 
     def upsert_vstp(self, msg: Dict[str, Any]) -> Optional[VstpSchedule]:
         root = msg.get("VSTPCIFMsgV1") or msg.get("VSTPCIFMsgV1_1") or msg.get("VSTPCIFMsgV1_0")
@@ -936,6 +1058,12 @@ class HumanView:
         uid = (sched.get("CIF_train_uid") or root.get("CIF_train_uid") or "").strip()
         start_date = (sched.get("schedule_start_date") or root.get("schedule_start_date") or "").strip()
         end_date = (sched.get("schedule_end_date") or root.get("schedule_end_date") or "").strip()
+        days_run = (sched.get("schedule_days_runs") or root.get("schedule_days_runs") or "").strip()
+        withdrawn = self.vstp_withdrawal(msg)
+        if withdrawn:
+            # Withdrawn or cancelled service: stop matching trains to it.
+            self._remove_vstp(*withdrawn)
+            return None
         segments = sched.get("schedule_segment") or []
         if isinstance(segments, dict):
             segments = [segments]
@@ -986,31 +1114,107 @@ class HumanView:
             start_date=start_date,
             end_date=end_date,
             locations=locations,
+            days_run=days_run,
         )
 
+        # A re-sent schedule replaces the earlier version instead of being indexed twice.
+        self._remove_vstp(uid, start_date)
+        self._index_vstp_schedule(vs)
+        return vs
+
+    def _index_vstp_schedule(self, vs: VstpSchedule) -> None:
+        """Add a VSTP schedule to the UID/date, headcode and TIPLOC lookup indices."""
         if vs.uid and vs.signalling_id:
             self.headcode_by_uid[vs.uid] = vs.signalling_id
 
-        if uid and start_date:
-            self.vstp_by_uid_date[(uid, start_date)] = vs
-        if signalling_id:
-            if signalling_id not in self.vstp_by_headcode:
-                self.vstp_by_headcode[signalling_id] = []
-            self.vstp_by_headcode[signalling_id].append(vs)
+        if vs.uid and vs.start_date:
+            self.vstp_by_uid_date[(vs.uid, vs.start_date)] = vs
+        if vs.signalling_id:
+            self.vstp_by_headcode.setdefault(vs.signalling_id, []).append(vs)
 
         # Build TIPLOC index for VSTP schedules
         for stop_idx, loc_tuple in enumerate(vs.locations):
             tiploc = self._normalize_tiploc(loc_tuple[0])
             if not tiploc:
                 continue
-            # Use departure or arrival time as planned_hhmm
             planned_hhmm = loc_tuple[2] or loc_tuple[1]  # dep or arr
-            if tiploc not in self.schedules_by_tiploc:
-                self.schedules_by_tiploc[tiploc] = []
-            # Add entry: (schedule_object, stop_index, planned_hhmm)
-            self.schedules_by_tiploc[tiploc].append((vs, stop_idx, planned_hhmm))
+            self.schedules_by_tiploc.setdefault(tiploc, []).append((vs, stop_idx, planned_hhmm))
 
-        return vs
+    def _remove_vstp(self, uid: str, start_date: str) -> bool:
+        """Drop an indexed VSTP schedule; return whether one was present."""
+        existing = self.vstp_by_uid_date.pop((uid, start_date), None)
+        if existing is None:
+            return False
+
+        def keep(schedule: Any) -> bool:
+            return not (
+                isinstance(schedule, VstpSchedule)
+                and schedule.uid == uid
+                and schedule.start_date == start_date
+            )
+
+        headcode = existing.signalling_id
+        if headcode in self.vstp_by_headcode:
+            remaining = [s for s in self.vstp_by_headcode[headcode] if keep(s)]
+            if remaining:
+                self.vstp_by_headcode[headcode] = remaining
+            else:
+                del self.vstp_by_headcode[headcode]
+        for loc_tuple in existing.locations:
+            tiploc = self._normalize_tiploc(loc_tuple[0])
+            if tiploc in self.schedules_by_tiploc:
+                self.schedules_by_tiploc[tiploc] = [
+                    entry for entry in self.schedules_by_tiploc[tiploc] if keep(entry[0])
+                ]
+        return True
+
+    def load_vstp_from_db(
+        self,
+        db: Any,
+        *,
+        service_date: Optional[str] = None,
+        headcode_filter: Optional[str] = None,
+        quiet: bool = False,
+    ) -> int:
+        """Index persisted VSTP schedules not already held in memory; return how many were added.
+
+        Live VSTP messages only exist in memory, so without this every restart forgets
+        the late-notice services received earlier (still held in vstp_schedules).
+        """
+        if not service_date:
+            service_date = uk_today().isoformat()
+
+        added = 0
+        for rec in db.load_vstp_schedules_for_matching(service_date, headcode=headcode_filter):
+            if (rec["uid"], rec["start_date"]) in self.vstp_by_uid_date:
+                continue
+            locations = [
+                (
+                    loc["tiploc"],
+                    hhmmss_to_hhmm(loc["arrival"] or ""),
+                    hhmmss_to_hhmm(loc["departure"] or ""),
+                )
+                for loc in rec["locations"]
+                if loc["tiploc"]
+            ]
+            if not locations:
+                continue
+            self._index_vstp_schedule(VstpSchedule(
+                uid=rec["uid"],
+                signalling_id=rec["signalling_id"],
+                train_category=rec["train_category"],
+                power_type=rec["power_type"],
+                train_service_code=rec["train_service_code"],
+                start_date=rec["start_date"],
+                end_date=rec["end_date"],
+                locations=locations,
+                days_run=rec["days_run"],
+            ))
+            added += 1
+
+        if not quiet:
+            logger.info(f"SCHEDULE: indexed {added} persisted VSTP schedules for {service_date}")
+        return added
 
     def upsert_td(self, td_msg: Dict[str, Any]) -> Optional[TdState]:
         if not isinstance(td_msg, dict):
@@ -1039,6 +1243,14 @@ class HumanView:
 
         self.td_by_headcode[key] = state
         return state
+
+    @staticmethod
+    def _headcode_from_train_id(train_id: str) -> str:
+        """Extract the headcode from a 10-character TRUST train_id (e.g. 862C90MK17 -> 2C90)."""
+        candidate = (train_id or "")[2:6].upper()
+        if len(train_id or "") == 10 and re.fullmatch(r"[0-9][A-Z][0-9]{2}", candidate):
+            return candidate
+        return ""
 
     def upsert_trust(self, trust_msg: Dict[str, Any]) -> Optional[TrustState]:
         if not isinstance(trust_msg, dict):
@@ -1097,7 +1309,10 @@ class HumanView:
         if headcode:
             st.headcode = headcode
         else:
-            headcode = st.headcode
+            # TRUST movement messages carry no reporting number; it is embedded in train_id.
+            headcode = st.headcode or self._headcode_from_train_id(train_id)
+            if headcode:
+                st.headcode = headcode
         # If TRUST gives us a headcode, store it
         if headcode:
             self.trust_by_headcode[headcode] = st
@@ -1184,7 +1399,7 @@ class HumanView:
         if not vs and not self.td_by_headcode.get((td_area or "", headcode)):
             candidates = self._active_schedules(
                 self.vstp_by_headcode.get(headcode, []),
-                datetime.datetime.now(timezone.utc).date(),
+                uk_today(),
             )
             unique = resolve_ranked_candidates(
                 candidates,
@@ -1365,7 +1580,7 @@ class HumanView:
                 empty["match_info"] = match_info
                 return empty
         else:
-            service_date = datetime.datetime.now(timezone.utc).date()
+            service_date = uk_today()
             candidates = self._headcode_schedules(
                 headcode, service_date
             )

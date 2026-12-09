@@ -503,8 +503,8 @@ def test_ek_accepts_london_to_kent_route():
     assert result is True, "EK area should accept London to Kent route"
 
 
-def test_ek_accepts_london_only_route():
-    """Test that EK area accepts London-only route via geographic keyword filtering."""
+def test_ek_rejects_london_only_route():
+    """A London terminus alone is not evidence that a route enters East Kent."""
     resolver = Mock()
     smart = Mock()
     hv = HumanView(resolver=resolver, smart=smart)
@@ -527,6 +527,6 @@ def test_ek_accepts_london_only_route():
     
     resolver.name_for_tiploc.side_effect = mock_name_for_tiploc
     
-    # Test - should accept (has London keywords and allow_london_routes is True)
+    # London serves many routes outside the EK area.
     result = hv._schedule_passes_through_area(vs_london_only, "EK", None)
-    assert result is True, "EK area should accept London-only route when allow_london_routes is True"
+    assert result is False

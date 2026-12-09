@@ -22,7 +22,8 @@ vstp_by_headcode: Dict[str, List[VstpSchedule]] = {}  # Stores all schedules
 The `match_td_to_schedule()` function now:
 1. Considers all schedules with the matching headcode
 2. Restricts candidates to schedules valid on the TD observation date and applies CIF STP-version precedence
-3. Prefers TRUST train UID, then TD-area route/location evidence and planned-stop time
+3. Prefers TRUST train UID only when its schedule is compatible with available TD
+   route/location evidence, then uses TD-area evidence and planned-stop time
 4. Returns an explicit ambiguous result instead of selecting the first candidate when evidence ties
 
 ## Files Changed
@@ -37,6 +38,10 @@ Unresolved matches return `None` for the schedule plus `status="ambiguous"` and 
 without area context it reports ambiguity rather than returning an arbitrary schedule.
 “Unique” means unique among schedules currently loaded; per-TOC downloads can omit services from
 operators not included in the configured filter, so a headcode alone is not proof of global uniqueness.
+For EK, a London station alone is not evidence that a route reaches East Kent. In other areas
+or when reference data is unavailable, a match can still be based on weaker evidence and is
+not proof of the train's identity. Previously persisted dashboard rows are refreshed as new TD
+events arrive; they are not retroactively rematched.
 
 ## Migration Notes
 For any code that directly accesses `hv.vstp_by_headcode[headcode]` or `hv.sched_by_headcode[headcode]`:

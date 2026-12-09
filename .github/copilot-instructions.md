@@ -237,6 +237,7 @@ When `--db-path` and `--web-port` are set, a Flask web server starts on `http://
 - **`/`** - Latest TD state (all trains or filtered by area)
 - **`/train? area=XX&hc=YYYY`** - Drill-down for specific train
 - **`/events`** - Recent TD events (last 500)
+- **`/rtt`** - On-demand Realtime Trains location lookup; set `rtt_token` in YAML or `NROD_RAILHUB_RTT_TOKEN` server-side
 - **`/signal-mappings`** - Berth / Signal page; includes a station-to-station corridor explorer (`from_station`, `to_station`, `direction`, `date`; see `docs/corridor_explorer.md`)
 
 The dashboard uses raw HTML (no templates) for simplicity. Runs in daemon thread. 
@@ -244,6 +245,8 @@ The dashboard uses raw HTML (no templates) for simplicity. Runs in daemon thread
 ## Database Providers
 
 SQLite is the default; PostgreSQL is optional (`db_provider: postgres` + `db_url`, CLI `--db-provider`/`--db-url`, env `NROD_RAILHUB_DB_URL`; extra deps in `requirements-postgres.txt`). All connections go through `nrod_railhub/db_backend.py` (`connect`, `resolve_database_target`): write portable SQL with `?` markers, `ON CONFLICT` upserts, `conn.execute_returning_id()` instead of `lastrowid`, `conn.table_exists()/table_columns()` instead of `sqlite_master`/`PRAGMA`, and the `__PK__`/`__NOW_ISO__`/`__NOW_MS__` schema tokens. `td_listener.py` and `app/visualisation` stay SQLite-only; switching providers does not migrate data. See `docs/database_providers.md`. Live PostgreSQL tests run only with `NROD_RAILHUB_TEST_POSTGRES_URL` set.
+
+History retention is configured separately for TD berth events (`--retain-td-berth-days`), TD signal events (`--retain-td-signal-days`), S-class observations (`--retain-sclass-observations-days`), mapper observations (`--retain-mapper-observations-days`), and visualisation history (`--retain-visualisation-days`). Each defaults to 28 days; zero disables it. `--retention-max-rows` caps each category per check at 200,000 by default. Current state, reference data and reviewed mappings are preserved. See `docs/database_providers.md` before deploying to a large database.
 
 ## Known Issues & Future Work
 

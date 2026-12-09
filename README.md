@@ -257,9 +257,22 @@ When `--web-port` is set, open `http://localhost: PORT` in your browser:
 - **VSTP** - View and filter VSTP schedules with sorting and pagination
 - **CIF** - View and filter CIF schedules by TOC, headcode, status, etc.
 - **TRUST** - View TRUST train movement data
+- **RTT** - Search Realtime Trains services at a CRS or TIPLOC location by time, showing headcodes, UIDs and live times
 - **Mapper** - Configure and rebuild berth-signal correlation mappings
 
 Headcode-pattern clues are not presented as confirmed operations.
+
+RTT lookups are optional and made on demand. Add `rtt_token: "your-access-token"`
+to the YAML file passed with `--config`, or set `NROD_RAILHUB_RTT_TOKEN` in
+the server environment (which takes precedence). Obtain a long-lived access token
+from the [RTT API portal](https://api-portal.rtt.io). Protect the configuration
+file (for example, `chmod 600 nrod.yaml`) and do not share or commit the token.
+Access and time windows
+depend on your RTT entitlements and rate limits. Location searches return RTT
+service identities, not TRUST train IDs; the headcode link searches locally
+recorded TRUST state and can include multiple services with the same headcode.
+The dashboard listens on all interfaces and does not provide authentication;
+restrict access to trusted users, who could otherwise use your RTT allowance.
 
 ### Schedule Filtering and Sorting
 

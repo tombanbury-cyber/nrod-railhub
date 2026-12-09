@@ -13,6 +13,8 @@ def test_match_via_trust_uid_vstp():
     # Create HumanView with mock resolvers
     resolver = Mock()
     smart = Mock()
+    smart.lookup.return_value = {"stanox": "87701"}
+    resolver.stanox_for_tiploc.return_value = "87701"
     hv = HumanView(resolver=resolver, smart=smart)
 
     # Setup VSTP schedule
@@ -56,6 +58,8 @@ def test_match_via_trust_uid_itps():
     """Test matching via TRUST train_uid to ITPS schedule."""
     resolver = Mock()
     smart = Mock()
+    smart.lookup.return_value = {"stanox": "87701"}
+    resolver.stanox_for_tiploc.return_value = "87701"
     hv = HumanView(resolver=resolver, smart=smart)
 
     # Setup ITPS schedule
@@ -372,6 +376,90 @@ def test_trust_run_identity_selects_area_matching_uid_not_global_headcode_state(
     assert info["trust_train_id"] == "111111111"
 
 
+def test_conflicting_trust_route_does_not_override_td_location(tmp_path):
+    """A reused headcode's TRUST UID cannot override a different observed location."""
+    resolver = Mock()
+    resolver.tiploc_to_name = {
+        "THANET": "Thanet Parkway",
+        "RAMSGTE": "Ramsgate",
+        "GLASGOW": "Glasgow Central",
+        "EKILBRD": "East Kilbride",
+    }
+    resolver.name_for_tiploc.side_effect = resolver.tiploc_to_name.get
+    resolver.name_for_stanox.return_value = "Thanet Parkway"
+    resolver.stanox_for_tiploc.side_effect = {
+        "THANET": "89494",
+        "RAMSGTE": "88600",
+        "GLASGOW": "84200",
+        "EKILBRD": "83500",
+    }.get
+    smart = Mock()
+    smart.lookup.return_value = {"stanox": "89494"}
+    smart.berth_map = {("EK", "4979"): {"stanox": "89494"}}
+    hv = HumanView(resolver=resolver, smart=smart)
+    kent = ItpsSchedule(
+        uid="K12345", signalling_id="2J28", start_date="2026-01-17",
+        locations=[("THANET", "12:30", "12:31"), ("RAMSGTE", "13:00", "")],
+    )
+    scotland = ItpsSchedule(
+        uid="S12345", signalling_id="2J28", start_date="2026-01-17",
+        locations=[("GLASGOW", "", "12:31"), ("EKILBRD", "13:00", "")],
+    )
+    hv._index_itps_schedule(kent)
+    hv._index_itps_schedule(scotland)
+    trust = TrustState(train_id="123456789", train_uid="S12345")
+    hv.trust_by_headcode["2J28"] = trust
+    hv.td_by_headcode[("EK", "2J28")] = TdState(
+        descr="2J28", area_id="EK", to_berth="4979",
+        last_time_ms=iso_to_ms("2026-01-17T12:30:00Z") or 0,
+    )
+
+    for scoped in (False, True):
+        if scoped:
+            hv.trust_by_area_headcode[("EK", "2J28")] = trust
+        fields = hv.get_timetable_fields("2J28", td_area="EK")
+        assert fields["uid"] == "K12345"
+        assert fields["origin"] == "Thanet Parkway"
+
+    hv = HumanView(resolver=resolver, smart=smart)
+    hv._index_itps_schedule(scotland)
+    hv.trust_by_headcode["2J28"] = trust
+    hv.td_by_headcode[("EK", "2J28")] = TdState(
+        descr="2J28", area_id="EK", to_berth="4979",
+        last_time_ms=iso_to_ms("2026-01-17T12:30:00Z") or 0,
+    )
+    fields = hv.get_timetable_fields("2J28", td_area="EK")
+    assert fields["match_status"] == "unmatched"
+    assert fields["uid"] == ""
+    assert fields["origin"] == ""
+
+    from argparse import Namespace
+    from nrod_railhub.database import RailDB
+    from nrod_railhub.listener import Listener
+
+    db = RailDB(str(tmp_path / "rail.db"), enable_mapper=False)
+    try:
+        db.upsert_td_state(
+            "EK", "2J28", 1, "", "", "4979",
+            sched_dep="12:31", origin_name="Glasgow Central", uid="S12345",
+        )
+        listener = Listener(hv, Namespace(), db=db)
+        listener._persist_td_berth_event({
+            "msg_type": "CA",
+            "td_state": {
+                "area_id": "EK", "descr": "2J28", "to_berth": "4979",
+                "last_time_ms": iso_to_ms("2026-01-17T12:30:00Z"),
+            },
+        })
+        row = db._conn.execute(
+            "SELECT uid, origin_name, sched_dep, operation_type FROM td_state "
+            "WHERE td_area=? AND headcode=?", ("EK", "2J28"),
+        ).fetchone()
+        assert tuple(row) == ("", "", "", "Unknown")
+    finally:
+        db.close()
+
+
 def test_match_without_td_state():
     """Test matching when TD state doesn't exist."""
     resolver = Mock()
@@ -470,6 +558,7 @@ def test_match_prefers_uid_over_stanox():
 
     # Mock SMART and resolver to potentially match vs_wrong via STANOX
     smart.lookup.return_value = {"stanox": "87701"}
+    resolver.stanox_for_tiploc.return_value = "87701"
     resolver.name_for_stanox.return_value = "Clapham Junction"
     resolver.name_for_tiploc.return_value = "Clapham Junction"
 
@@ -895,3 +984,206 @@ def test_match_from_td_allowed_tocs_cache():
     # Should match and use cache
     assert sched is vs
     assert "TIPLOC index" in reason
+
+
+def _cif_record(uid, headcode, days, start="2026-10-17", end="2026-12-12", stp="P", category="XX"):
+    return {
+        "CIF_train_uid": uid,
+        "schedule_start_date": start,
+        "schedule_end_date": end,
+        "schedule_days_runs": days,
+        "CIF_stp_indicator": stp,
+        "schedule_segment": {
+            "signalling_id": headcode,
+            "CIF_train_category": category,
+            "CIF_power_type": "EMU",
+            "schedule_location": [
+                {"tiploc_code": "AAAA", "public_departure": "1300"},
+                {"tiploc_code": "BBBB", "public_arrival": "1330"},
+            ],
+        },
+    }
+
+
+def test_trust_headcode_derived_from_train_id():
+    """TRUST movements omit the reporting number, so it is read from train_id."""
+    hv = HumanView()
+    st = hv.upsert_trust({"body": {"train_id": "862C90MK17", "train_uid": "C43876", "msg_type": "0003"}})
+    assert st.headcode == "2C90"
+    assert hv.trust_by_headcode["2C90"] is st
+
+    malformed = hv.upsert_trust({"body": {"train_id": "123456789", "train_uid": "C43877"}})
+    assert malformed.headcode == ""
+
+
+def test_load_schedule_gz_keeps_schedules_for_other_weekdays(tmp_path):
+    """A Wednesday start must still index Saturday-only trains for later observations."""
+    import gzip
+    import json
+
+    path = tmp_path / "schedule.json.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as gz:
+        gz.write(json.dumps({"JsonScheduleV1": _cif_record("P86282", "1S26", "0000010")}) + "\n")
+
+    hv = HumanView()
+    hv.load_schedule_gz(str(path), service_date="2026-11-25", quiet=True)
+
+    assert [s.uid for s in hv.sched_by_headcode["1S26"]] == ["P86282"]
+
+
+def test_persisted_cif_schedules_enrich_td_state(tmp_path):
+    """Schedules persisted by an earlier run feed the live matcher without a download."""
+    from nrod_railhub.database import RailDB
+
+    db = RailDB(str(tmp_path / "cif.db"), save_raw_json=False)
+    db.insert_cif_schedule(_cif_record("P86282", "1S26", "0000010"), "SE")
+    # A cancellation of a single date shares the permanent record's UID and start date.
+    db.insert_cif_schedule(
+        {
+            "CIF_train_uid": "P86282",
+            "schedule_start_date": "2026-10-17",
+            "schedule_end_date": "2026-10-17",
+            "CIF_stp_indicator": "C",
+        },
+        "SE",
+    )
+
+    hv = HumanView()
+    assert hv.load_schedules_from_db(db, service_date="2026-11-28", quiet=True) == 1
+    assert hv.load_schedules_from_db(db, service_date="2026-11-28", quiet=True) == 0
+
+    saturday = iso_to_ms("2026-11-28T13:08:10Z") or 0
+    friday = iso_to_ms("2026-11-27T13:08:10Z") or 0
+    hv.td_by_headcode[("ZZ", "1S26")] = TdState(descr="1S26", area_id="ZZ", last_time_ms=saturday)
+    hv.td_by_headcode[("YY", "1S26")] = TdState(descr="1S26", area_id="YY", last_time_ms=friday)
+
+    matched = hv.get_timetable_fields("1S26", td_area="ZZ")
+    assert matched["uid"] == "P86282"
+    assert matched["category"] == "XX"
+    assert hv.get_timetable_fields("1S26", td_area="YY")["uid"] == ""
+    db.close()
+
+
+def test_schedule_db_is_queried_per_headcode_on_demand(tmp_path):
+    """With a schedule DB attached, schedules are pulled in on first sight and rechecked later."""
+    from nrod_railhub.database import RailDB
+
+    db = RailDB(str(tmp_path / "lazy.db"), save_raw_json=False)
+    hv = HumanView()
+    hv.schedule_db = db
+    hv.schedule_db_refresh_s = 0  # recheck on every lookup
+    hv.td_by_headcode[("ZZ", "1S26")] = TdState(
+        descr="1S26", area_id="ZZ", last_time_ms=iso_to_ms("2026-11-28T13:08:10Z") or 0
+    )
+
+    assert hv.get_timetable_fields("1S26", td_area="ZZ")["uid"] == ""
+    assert "1S26" not in hv.sched_by_headcode  # nothing preloaded
+
+    # Imported later (e.g. by the background all-TOC import) and picked up on the next lookup.
+    db.insert_cif_schedule(_cif_record("P86282", "1S26", "0000010", end="2099-12-31"), "ZZ")
+    assert hv.get_timetable_fields("1S26", td_area="ZZ")["uid"] == "P86282"
+    assert len(hv.sched_by_headcode["1S26"]) == 1  # rechecks don't duplicate
+    db.close()
+
+
+def _vstp_msg(uid="W01880", start="2026-02-16", end="2026-02-16", headcode="8Y92",
+              days="1111111", transaction="Create", stp="N", with_segments=True):
+    schedule = {
+        "CIF_train_uid": uid,
+        "schedule_start_date": start,
+        "schedule_end_date": end,
+        "schedule_days_runs": days,
+        "CIF_stp_indicator": stp,
+    }
+    if with_segments:
+        schedule["schedule_segment"] = [{
+            "signalling_id": headcode,
+            "CIF_train_category": "DD",
+            "schedule_location": [
+                {"location": {"tiploc": {"tiploc_id": "AAAA"}},
+                 "scheduled_departure_time": "130000", "scheduled_arrival_time": " "},
+                {"location": {"tiploc": {"tiploc_id": "BBBB"}},
+                 "scheduled_arrival_time": "133000", "scheduled_departure_time": " "},
+            ],
+        }]
+    return {"VSTPCIFMsgV1": {"schedule": schedule, "transaction_type": transaction}}
+
+
+def test_vstp_delete_and_cancellation_remove_the_schedule():
+    hv = HumanView()
+    assert hv.upsert_vstp(_vstp_msg()) is not None
+    assert [s.uid for s in hv.vstp_by_headcode["8Y92"]] == ["W01880"]
+    assert hv.vstp_by_headcode["8Y92"][0].days_run == "1111111"
+
+    # Re-sending the same schedule replaces it rather than duplicating it.
+    hv.upsert_vstp(_vstp_msg())
+    assert len(hv.vstp_by_headcode["8Y92"]) == 1
+    assert len(hv.schedules_by_tiploc["AAAA"]) == 1
+
+    delete = _vstp_msg(transaction="Delete", with_segments=False)
+    assert HumanView.vstp_withdrawal(delete) == ("W01880", "2026-02-16")
+    assert hv.upsert_vstp(delete) is None
+    assert "8Y92" not in hv.vstp_by_headcode
+    assert ("W01880", "2026-02-16") not in hv.vstp_by_uid_date
+    assert hv.schedules_by_tiploc["AAAA"] == []
+
+    hv.upsert_vstp(_vstp_msg())
+    assert hv.upsert_vstp(_vstp_msg(stp="C", with_segments=False)) is None
+    assert "8Y92" not in hv.vstp_by_headcode
+
+
+def test_vstp_with_stp_c_but_full_schedule_still_matches():
+    """Some real VSTP creates carry STP 'C' with a complete schedule; they must not be dropped."""
+    hv = HumanView()
+    msg = _vstp_msg(stp="C")
+
+    assert HumanView.vstp_withdrawal(msg) is None
+    assert hv.upsert_vstp(msg) is not None
+    assert len(hv.vstp_by_headcode["8Y92"]) == 1
+
+
+def test_persisted_vstp_schedules_are_reloaded_after_restart(tmp_path):
+    from nrod_railhub.database import RailDB
+
+    db = RailDB(str(tmp_path / "vstp.db"), save_raw_json=False)
+    db.insert_vstp_schedule(_vstp_msg(days="1000000"))
+
+    hv = HumanView()
+    assert hv.load_vstp_from_db(db, service_date="2026-02-16", quiet=True) == 1
+    assert hv.load_vstp_from_db(db, service_date="2026-02-16", quiet=True) == 0
+
+    loaded = hv.vstp_by_headcode["8Y92"][0]
+    assert loaded.days_run == "1000000"
+    assert loaded.locations == [("AAAA", "", "13:00"), ("BBBB", "13:30", "")]
+    assert hv.schedules_by_tiploc["BBBB"][0][0] is loaded
+
+    assert HumanView().load_vstp_from_db(db, service_date="2026-03-01", quiet=True) == 0  # expired
+
+    db.delete_vstp_schedule("W01880", "2026-02-16")
+    assert HumanView().load_vstp_from_db(db, service_date="2026-02-16", quiet=True) == 0
+    db.close()
+
+
+def test_overnight_train_matches_schedule_of_its_activation_day():
+    """A Friday-only train seen at 00:20 on Saturday is matched via the TRUST activation day."""
+    friday_only = ItpsSchedule(
+        uid="P12345", signalling_id="2C90", start_date="2026-10-01", end_date="2026-12-31",
+        days_run="0000100", stp_indicator="P",
+        locations=[("AAAA", "", "23:50"), ("BBBB", "00:40", "")],
+    )
+
+    def lookup(train_id_day):
+        hv = HumanView()
+        hv.sched_by_headcode["2C90"] = [friday_only]
+        hv.sched_by_uid_date[("P12345", "2026-10-01")] = friday_only
+        hv.upsert_trust({"body": {
+            "train_id": f"862C90MK{train_id_day}", "train_uid": "P12345", "msg_type": "0003",
+            "event_timestamp": iso_to_ms("2026-11-28T00:19:00Z"),
+        }})
+        hv.td_by_headcode[("ZZ", "2C90")] = TdState(
+            descr="2C90", area_id="ZZ", last_time_ms=iso_to_ms("2026-11-28T00:20:00Z") or 0
+        )
+        return hv.match_td_to_schedule("ZZ", "2C90")[0]
+
+    assert lookup("27") is friday_only
+    assert lookup("28") is None  # activated on Saturday: the Friday-only schedule does not apply

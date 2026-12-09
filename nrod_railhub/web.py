@@ -28,8 +28,41 @@ from .database import RailDB
 from .db_backend import DB_ERRORS, connect, is_postgres_target
 from .logging_config import get_logger
 from .interesting import classify_interesting_train, format_location
+from .rtt import RTTError, lookup_location
 
 logger = get_logger("web")
+
+HISTORY_RETENTION_FIELDS = (
+    ("retain_td_berth_days", "TD berth events and movements"),
+    ("retain_td_signal_days", "TD signal events, bytes and changes"),
+    ("retain_sclass_observations_days", "S-class movement observations"),
+    ("retain_mapper_observations_days", "Mapper observations"),
+    ("retain_visualisation_days", "Visualisation events and inference runs"),
+)
+
+def _retention_value(config: Dict[str, Any], key: str, default: Any) -> Any:
+    value = config.get(key)
+    if value is None:
+        value = config.get(key.replace("_", "-"))
+    return default if value is None else value
+
+
+def _retention_form_error() -> Optional[str]:
+    fields = [key for key, _ in HISTORY_RETENTION_FIELDS] + ["retain_cif_days"]
+    fields += ["retention_interval", "retention_batch_size", "retention_max_rows"]
+    for key in fields:
+        value = request.form.get(key, "").strip()
+        if not value:
+            continue
+        try:
+            number = int(value)
+        except ValueError:
+            return f"{key} must be an integer"
+        minimum = 1 if key.startswith("retention_") else 0
+        if number < minimum:
+            return f"{key} must be at least {minimum}"
+    return None
+
 
 def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = None, log_queue: Optional["queue.Queue[str]"] = None) -> None:
     app = Flask(__name__)
@@ -52,7 +85,7 @@ def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = No
                 config = yaml.safe_load(f)
                 return config if isinstance(config, dict) else {}
         except Exception as e:
-            logger.error(f"Error loading config from {_config_path}: {e}")
+            logger.error("Error loading config from %s (%s)", _config_path, type(e).__name__)
             return {}
     
     def save_yaml_config(config: Dict[str, Any]) -> bool:
@@ -116,6 +149,7 @@ def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = No
             f"<a href='/raw-events' class='navlink {'active' if active=='raw' else ''}'>Raw Events</a>"
             f"<a href='/signals' class='navlink {'active' if active=='signals' else ''}'>Signals</a>"
             f"<a href='/trust' class='navlink {'active' if active=='trust' else ''}'>TRUST</a>"
+            f"<a href='/rtt' class='navlink {'active' if active=='rtt' else ''}'>RTT</a>"
             f"<a href='/vstp' class='navlink {'active' if active=='vstp' else ''}'>VSTP</a>"
             f"<a href='/cif' class='navlink {'active' if active=='cif' else ''}'>CIF</a>"
             f"<a href='/tocs' class='navlink {'active' if active=='tocs' else ''}'>TOCs</a>"
@@ -600,6 +634,9 @@ filterInput.addEventListener('input', updateFilter);
             action = request.form.get("action", "")
             
             if action == "save_config":
+                error = _retention_form_error()
+                if error:
+                    return render_page("Configuration - NR RailHub", [html.escape(error)], active="config"), 400
                 # Build config dict from form data
                 config_data = load_yaml_config()
                 
@@ -667,25 +704,46 @@ filterInput.addEventListener('input', updateFilter);
                 
                 # Data Retention
                 retain_trust_days_str = request.form.get("retain_trust_days", "").strip()
+                config_data.pop("retain_trust_days", None)
                 if retain_trust_days_str:
                     config_data["retain-trust-days"] = int(retain_trust_days_str)
                 elif "retain-trust-days" in config_data:
                     del config_data["retain-trust-days"]
                 
                 retain_vstp_days_str = request.form.get("retain_vstp_days", "").strip()
+                config_data.pop("retain_vstp_days", None)
                 if retain_vstp_days_str:
                     config_data["retain-vstp-days"] = int(retain_vstp_days_str)
                 elif "retain-vstp-days" in config_data:
                     del config_data["retain-vstp-days"]
+
+                for key, _label in (("retain_cif_days", "CIF"), *HISTORY_RETENTION_FIELDS):
+                    if key not in request.form:
+                        continue
+                    value = request.form.get(key, "").strip()
+                    config_data.pop(key, None)
+                    if value:
+                        config_data[key.replace("_", "-")] = int(value)
+                    elif key == "retain_cif_days":
+                        config_data.pop(key.replace("_", "-"), None)
+                    else:
+                        config_data[key.replace("_", "-")] = 0
+                if "retention_max_rows" in request.form:
+                    value = request.form.get("retention_max_rows", "").strip()
+                    if value:
+                        config_data.pop("retention_max_rows", None)
+                        config_data["retention-max-rows"] = int(value)
                 
                 retention_interval_str = request.form.get("retention_interval", "").strip()
                 if retention_interval_str:
+                    config_data.pop("retention_interval", None)
                     config_data["retention-interval"] = int(retention_interval_str)
                 elif "retention-interval" in config_data:
                     del config_data["retention-interval"]
                 
                 retention_batch_size_str = request.form.get("retention_batch_size", "").strip()
                 if retention_batch_size_str:
+                    config_data.pop("retention_batch_size", None)
                     config_data["retention-batch-size"] = int(retention_batch_size_str)
                 elif "retention-batch-size" in config_data:
                     del config_data["retention-batch-size"]
@@ -999,6 +1057,13 @@ filterInput.addEventListener('input', updateFilter);
         retention_batch_size = config_data.get('retention_batch_size') if config_data.get('retention_batch_size') is not None else config_data.get('retention-batch-size', 1000)
         body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Retain TRUST (days):</label><input type='number' name='retain_trust_days' value=\"{retain_trust_days}\" placeholder='Leave empty to disable' style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Days to keep TRUST messages</span></div>")
         body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Retain VSTP (days):</label><input type='number' name='retain_vstp_days' value=\"{retain_vstp_days}\" placeholder='Leave empty to disable' style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Days to keep VSTP schedules</span></div>")
+        retain_cif_days = _retention_value(config_data, "retain_cif_days", "")
+        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:280px'>Retain CIF schedules (days):</label><input type='number' name='retain_cif_days' value=\"{retain_cif_days}\" placeholder='Leave empty to disable' style='width:150px;padding:6px'></div>")
+        for key, label in HISTORY_RETENTION_FIELDS:
+            value = _retention_value(config_data, key, 28)
+            body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:280px'>Retain {label} (days):</label><input type='number' min='0' name='{key}' value=\"{value}\" style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>0 disables cleanup</span></div>")
+        max_rows = _retention_value(config_data, "retention_max_rows", 200000)
+        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:280px'>Maximum rows per category:</label><input type='number' min='1' name='retention_max_rows' value=\"{max_rows}\" style='width:150px;padding:6px'></div>")
         body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Check Interval (sec):</label><input type='number' name='retention_interval' value=\"{retention_interval}\" style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Time between retention checks</span></div>")
         body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Batch Size:</label><input type='number' name='retention_batch_size' value=\"{retention_batch_size}\" style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Records per deletion batch</span></div>")
         body.append("</fieldset>")
@@ -1574,6 +1639,102 @@ filterInput.addEventListener('input', updateFilter);
         next_params["page"] = str(page + 1)
         body.append(f"<p><a href='/td-decode-lab?{urlencode(next_params)}'>Next →</a></p>")
         return render_page("TD Decode Lab - NR RailHub", body, active="td-decode-lab")
+
+    @app.get("/rtt")
+    def rtt_location():
+        code = request.args.get("code", "").strip().upper()
+        time_from = request.args.get("time_from", "").strip()
+        window = request.args.get("window", "60").strip()
+        body = [
+            "<h2>Realtime Trains location lookup</h2>",
+            "<p>Search by CRS or TIPLOC to find service UIDs and headcodes. "
+            "RTT service identities are not TRUST train IDs.</p>",
+            "<form method='get'>"
+            f"<label>Location code <input name='code' maxlength='16' required value='{html.escape(code)}'></label> "
+            f"<label>From (local time) <input type='datetime-local' name='time_from' value='{html.escape(time_from)}'></label> "
+            f"<label>Window in minutes <input type='number' name='window' min='1' max='1439' value='{html.escape(window)}'></label> "
+            "<button type='submit'>Search</button></form>",
+        ]
+        if not request.args:
+            return render_page("Realtime Trains - NR RailHub", body, active="rtt")
+
+        try:
+            if not code or len(code) > 16 or not code.isascii() or not code.isalnum():
+                raise ValueError("Enter a valid CRS or TIPLOC location code.")
+            if time_from:
+                if "T" not in time_from:
+                    raise ValueError("Enter a date and local time.")
+                parsed_time = datetime.fromisoformat(time_from)
+                if parsed_time.tzinfo is not None:
+                    raise ValueError("Enter a local time without a timezone.")
+            if not window.isascii() or not window.isdigit() or not 1 <= int(window) <= 1439:
+                raise ValueError("The time window must be between 1 and 1439 minutes.")
+        except ValueError as exc:
+            body.append(f"<p>{html.escape(str(exc))}</p>")
+            return render_page("Realtime Trains - NR RailHub", body, active="rtt"), 400
+
+        try:
+            config = load_yaml_config()
+            config_token = config.get("rtt_token", config.get("rtt-token"))
+            result = lookup_location(code, time_from, int(window), config_token)
+        except RTTError as exc:
+            body.append(f"<p>{html.escape(str(exc))}</p>")
+            return render_page("Realtime Trains - NR RailHub", body, active="rtt"), 502
+
+        status = result.get("systemStatus")
+        if isinstance(status, dict):
+            for key, label in (("realtimeNetworkRail", "Network Rail feed"), ("rttCore", "RTT core")):
+                if status.get(key) and status[key] != "OK":
+                    body.append(f"<p>{label}: {html.escape(str(status[key]))}</p>")
+
+        def display(value):
+            return html.escape(str(value)) if value is not None else ""
+
+        def places(service, key):
+            entries = service.get(key)
+            if not isinstance(entries, list):
+                return ""
+            return ", ".join(
+                display(entry.get("location", {}).get("description"))
+                for entry in entries
+                if isinstance(entry, dict) and isinstance(entry.get("location"), dict)
+            )
+
+        body.append("<p>Times include the offset supplied by RTT. TRUST links search local state by headcode and may include other services.</p>")
+        body.append("<table><tr><th>Headcode</th><th>UID</th><th>Origin date</th>"
+                    "<th>Origin</th><th>Destination</th><th>Activity</th>"
+                    "<th>Scheduled</th><th>Actual / forecast</th><th>RTT service identity</th></tr>")
+        for service in result["services"]:
+            metadata = service.get("scheduleMetadata") or {}
+            temporal = service.get("temporalData") or {}
+            headcode = metadata.get("trainReportingIdentity") or ""
+            activity = next((name for name in ("departure", "arrival", "pass")
+                             if isinstance(temporal.get(name), dict)), "")
+            times = temporal.get(activity, {})
+            scheduled = times.get("scheduleAdvertised") or times.get("scheduleInternal")
+            realtime = times.get("realtimeActual") or times.get("realtimeForecast") or times.get("realtimeEstimate")
+            realtime_label = ("Actual" if times.get("realtimeActual") else
+                              "Forecast" if times.get("realtimeForecast") else
+                              "Estimate" if times.get("realtimeEstimate") else "")
+            if times.get("isCancelled") or temporal.get("displayAs") == "CANCELLED":
+                realtime_label = "Cancelled"
+            elif times.get("realtimeNoReport") and not realtime:
+                realtime_label = "No report"
+            headcode_cell = display(headcode)
+            if headcode:
+                url = "/trust?" + urlencode({"headcode": headcode, "view": "state"})
+                headcode_cell = f"<a href='{html.escape(url)}'>{headcode_cell}</a>"
+            body.append(
+                f"<tr><td>{headcode_cell}</td><td>{display(metadata.get('identity'))}</td>"
+                f"<td>{display(metadata.get('departureDate'))}</td><td>{places(service, 'origin')}</td>"
+                f"<td>{places(service, 'destination')}</td><td>{display(activity)}</td>"
+                f"<td>{display(scheduled)}</td><td>{display(realtime_label)} {display(realtime)}</td>"
+                f"<td>{display(metadata.get('uniqueIdentity'))}</td></tr>"
+            )
+        body.append("</table>")
+        if not result["services"]:
+            body.append("<p>No services found for this location and time window.</p>")
+        return render_page("Realtime Trains - NR RailHub", body, active="rtt")
 
     @app.get("/trust")
     def trust():
@@ -3769,6 +3930,9 @@ filterInput.addEventListener('input', updateFilter);
             action = request.form.get("action", "")
             
             if action == "save":
+                error = _retention_form_error()
+                if error:
+                    return render_page("Settings - NR RailHub", [html.escape(error)], active="config"), 400
                 # Save retention settings to YAML config
                 config = load_yaml_config()
                 
@@ -3780,20 +3944,41 @@ filterInput.addEventListener('input', updateFilter);
                 save_raw_json = request.form.get("save_raw_json") == "on"
                 
                 # Update config (convert to int if not empty)
+                config.pop("retain_trust_days", None)
                 if retain_trust_days:
                     config["retain-trust-days"] = int(retain_trust_days)
                 elif "retain-trust-days" in config:
                     del config["retain-trust-days"]
                 
+                config.pop("retain_vstp_days", None)
                 if retain_vstp_days:
                     config["retain-vstp-days"] = int(retain_vstp_days)
                 elif "retain-vstp-days" in config:
                     del config["retain-vstp-days"]
+
+                for key, _label in (("retain_cif_days", "CIF"), *HISTORY_RETENTION_FIELDS):
+                    if key not in request.form:
+                        continue
+                    value = request.form.get(key, "").strip()
+                    config.pop(key, None)
+                    if value:
+                        config[key.replace("_", "-")] = int(value)
+                    elif key == "retain_cif_days":
+                        config.pop(key.replace("_", "-"), None)
+                    else:
+                        config[key.replace("_", "-")] = 0
+                if "retention_max_rows" in request.form:
+                    value = request.form.get("retention_max_rows", "").strip()
+                    if value:
+                        config.pop("retention_max_rows", None)
+                        config["retention-max-rows"] = int(value)
                 
                 if retention_interval:
+                    config.pop("retention_interval", None)
                     config["retention-interval"] = int(retention_interval)
                 
                 if retention_batch_size:
+                    config.pop("retention_batch_size", None)
                     config["retention-batch-size"] = int(retention_batch_size)
                 
                 # Update save-raw-json setting
@@ -3834,10 +4019,10 @@ filterInput.addEventListener('input', updateFilter);
         
         # Load current config
         config = load_yaml_config()
-        retain_trust_days = config.get("retain-trust-days", "")
-        retain_vstp_days = config.get("retain-vstp-days", "")
-        retention_interval = config.get("retention-interval", 3600)
-        retention_batch_size = config.get("retention-batch-size", 1000)
+        retain_trust_days = config.get("retain_trust_days", config.get("retain-trust-days", ""))
+        retain_vstp_days = config.get("retain_vstp_days", config.get("retain-vstp-days", ""))
+        retention_interval = config.get("retention_interval", config.get("retention-interval", 3600))
+        retention_batch_size = config.get("retention_batch_size", config.get("retention-batch-size", 1000))
         save_raw_json = config.get("save-raw-json", True)
         
         # Render form
@@ -3850,6 +4035,13 @@ filterInput.addEventListener('input', updateFilter);
         body.append(f"<td><input type='number' name='retain_trust_days' id='retain_trust_days' value='{retain_trust_days}' placeholder='Leave empty to disable' style='width:150px'></td></tr>")
         body.append("<tr><td><label for='retain_vstp_days'>Retain VSTP schedules (days):</label></td>")
         body.append(f"<td><input type='number' name='retain_vstp_days' id='retain_vstp_days' value='{retain_vstp_days}' placeholder='Leave empty to disable' style='width:150px'></td></tr>")
+        retain_cif_days = _retention_value(config, "retain_cif_days", "")
+        body.append(f"<tr><td><label for='retain_cif_days'>Retain CIF schedules (days):</label></td><td><input type='number' name='retain_cif_days' id='retain_cif_days' value='{retain_cif_days}' placeholder='Leave empty to disable'></td></tr>")
+        for key, label in HISTORY_RETENTION_FIELDS:
+            value = _retention_value(config, key, 28)
+            body.append(f"<tr><td><label for='{key}'>Retain {label} (days):</label></td><td><input type='number' min='0' name='{key}' id='{key}' value='{value}'> <span>0 disables cleanup</span></td></tr>")
+        max_rows = _retention_value(config, "retention_max_rows", 200000)
+        body.append(f"<tr><td><label for='retention_max_rows'>Maximum rows per category:</label></td><td><input type='number' min='1' name='retention_max_rows' id='retention_max_rows' value='{max_rows}'></td></tr>")
         body.append("<tr><td><label for='retention_interval'>Retention check interval (seconds):</label></td>")
         body.append(f"<td><input type='number' name='retention_interval' id='retention_interval' value='{retention_interval}' style='width:150px'></td></tr>")
         body.append("<tr><td><label for='retention_batch_size'>Retention batch size:</label></td>")
@@ -3861,7 +4053,7 @@ filterInput.addEventListener('input', updateFilter);
         body.append("</form>")
         
         body.append("<h3>Manual Purge</h3>")
-        body.append("<p>Run purge immediately with current settings (does not require restart).</p>")
+        body.append("<p>Run a manual purge of TRUST messages and VSTP schedules only (does not require restart).</p>")
         body.append("<form method='post'>")
         body.append("<input type='hidden' name='action' value='purge'>")
         body.append(f"<input type='hidden' name='retain_trust_days' value='{retain_trust_days}'>")

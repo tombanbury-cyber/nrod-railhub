@@ -123,6 +123,7 @@ class VstpSchedule:
     train_service_code: str = ""
     locations: List[Tuple[str, str, str]] = field(default_factory=list)
     # list of (tiploc, arr_hhmm, dep_hhmm)
+    days_run: str = ""               # 7-char 0/1 string Mon..Sun (may be blank)
 
 
 @dataclass
