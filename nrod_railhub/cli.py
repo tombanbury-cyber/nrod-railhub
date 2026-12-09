@@ -294,6 +294,12 @@ def connect_and_run(args: argparse.Namespace) -> None:
         retention_check_interval_s=getattr(args, "retention_interval", 3600),
         retention_batch_size=getattr(args, "retention_batch_size", 1000),
         save_raw_json=getattr(args, "save_raw_json", True),
+        retain_td_berth_days=getattr(args, "retain_td_berth_days", 28),
+        retain_td_signal_days=getattr(args, "retain_td_signal_days", 28),
+        retain_sclass_observations_days=getattr(args, "retain_sclass_observations_days", 28),
+        retain_mapper_observations_days=getattr(args, "retain_mapper_observations_days", 28),
+        retain_visualisation_days=getattr(args, "retain_visualisation_days", 28),
+        retention_max_rows=getattr(args, "retention_max_rows", 200000),
     ) if db_path else None
     
     if db is not None:
@@ -331,6 +337,11 @@ def connect_and_run(args: argparse.Namespace) -> None:
             "SCHEDULE: failed to load; continuing without timetable enrichment",
             exc_info=True,
         )
+
+    # Persisted CIF schedules (earlier runs, per-TOC and all-TOC imports) are pulled into the
+    # live matcher per headcode on first sight, so the full network never sits in memory.
+    if db is not None and getattr(args, "use_schedule", True):
+        hv.schedule_db = db
 
 
     
@@ -616,6 +627,18 @@ def parse_args() -> argparse.Namespace:
                    help="Seconds between retention checks (default: 3600)")
     p.add_argument("--retention-batch-size", type=int, default=1000,
                    help="Batch size for deletion (default: 1000)")
+    p.add_argument("--retain-td-berth-days", type=int, default=28,
+                   help="Days to retain TD berth events and movements (0 disables; default: 28)")
+    p.add_argument("--retain-td-signal-days", type=int, default=28,
+                   help="Days to retain TD signal events, bytes and changes (0 disables; default: 28)")
+    p.add_argument("--retain-sclass-observations-days", type=int, default=28,
+                   help="Days to retain S-class movement observations (0 disables; default: 28)")
+    p.add_argument("--retain-mapper-observations-days", type=int, default=28,
+                   help="Days to retain mapper observations (0 disables; default: 28)")
+    p.add_argument("--retain-visualisation-days", type=int, default=28,
+                   help="Days to retain visualisation events and inference runs (0 disables; default: 28)")
+    p.add_argument("--retention-max-rows", type=int, default=200000,
+                   help="Maximum historical rows deleted per category per check (default: 200000)")
     
     # Raw JSON storage setting
     p.add_argument("--no-save-raw-json", dest="save_raw_json", action="store_false", default=True,
@@ -654,6 +677,16 @@ def parse_args() -> argparse.Namespace:
             logger.error(f"Error loading configuration file: {e}")
             sys.exit(1)
     
+    for name in ("retain_td_berth_days", "retain_td_signal_days", "retain_sclass_observations_days",
+                 "retain_mapper_observations_days", "retain_visualisation_days"):
+        value = getattr(args, name)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            p.error(f"{name} must be a non-negative integer")
+    for name in ("retention_interval", "retention_batch_size", "retention_max_rows"):
+        value = getattr(args, name)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            p.error(f"{name} must be a positive integer")
+
     # Validate required fields after config merge
     if not args.user:
         p.error("--user is required (either via command-line or config file)")
@@ -671,6 +704,65 @@ def parse_args() -> argparse.Namespace:
 
 
 
+
+
+def import_all_toc_schedules(
+    args: argparse.Namespace,
+    db: RailDB,
+    startup_log_queue=None,
+) -> int:
+    """Persist unexpired schedules from the all-TOC SCHEDULE extract; return how many were saved.
+
+    Operators without a per-TOC feed (freight, Network Rail, test, ...) are only
+    available in this file. Records are stored under their own ATOC code.
+    """
+    import gzip
+    import json
+
+    path = pathlib.Path(args.schedule_cache).expanduser()
+    if getattr(args, "schedule_refresh", False) or not path.exists():
+        _emit_startup_feedback("Schedule: downloading all-TOC timetable...", startup_log_queue)
+        ScheduleResolver().download(
+            username=args.user,
+            password=args.password,
+            out_gz=str(path),
+            schedule_type=getattr(args, "schedule_type", "CIF_ALL_FULL_DAILY"),
+            day=getattr(args, "schedule_day", "toc-full"),
+            quiet=False,
+        )
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    saved = 0
+    scanned = 0
+    with gzip.open(path, "rt", encoding="utf-8", errors="replace") as schedule_file:
+        for line in schedule_file:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            record = obj.get("JsonScheduleV1")
+            if not isinstance(record, dict):
+                continue
+            if (record.get("transaction_type") or "").lower() == "delete":
+                continue
+            end_date = (record.get("schedule_end_date") or "").strip()
+            if end_date and end_date < today:
+                continue
+
+            scanned += 1
+            if db.insert_cif_schedule(record, (record.get("atoc_code") or "ZZ").strip() or "ZZ", store_raw=False):
+                saved += 1
+            if scanned % 20000 == 0:
+                logger.info(f"Schedule: all-TOC import processed {scanned} records")
+
+    _emit_startup_feedback(
+        f"Schedule: all-TOC import finished ({saved} of {scanned} unexpired records saved).",
+        startup_log_queue,
+    )
+    return saved
 
 
 def load_schedule_data(
@@ -693,6 +785,31 @@ def load_schedule_data(
         return
 
     logger.info(f"TOC filter configured: {', '.join(toc_filter)}")
+
+    # Only TOCs with a business code have a per-TOC feed; the rest need the all-TOC file.
+    no_feed = [
+        toc for toc in toc_filter
+        if not (toc_resolver.TOC_DATA.get(toc.upper()) or {}).get("business_code")
+    ]
+    if no_feed:
+        if db is None:
+            _emit_startup_feedback(
+                f"Schedule: no per-TOC feed for {', '.join(no_feed)}; a database is required to import the all-TOC timetable.",
+                startup_log_queue,
+            )
+        else:
+            _emit_startup_feedback(
+                f"Schedule: no per-TOC feed for {', '.join(no_feed)}; importing the all-TOC timetable in the background.",
+                startup_log_queue,
+            )
+
+            def _run_all_toc_import() -> None:
+                try:
+                    import_all_toc_schedules(args, db, startup_log_queue)
+                except Exception:
+                    logger.error("Schedule: all-TOC import failed", exc_info=True)
+
+            threading.Thread(target=_run_all_toc_import, name="schedule-all-toc-import", daemon=True).start()
 
     schedule_resolver = ScheduleResolver()
     cache_dir = str(pathlib.Path(args.schedule_cache).expanduser().parent)

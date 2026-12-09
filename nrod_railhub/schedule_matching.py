@@ -6,7 +6,42 @@ import datetime
 from dataclasses import dataclass
 from typing import Any, Callable, Generic, Hashable, Iterable, Optional, TypeVar
 
+try:
+    from zoneinfo import ZoneInfo
+
+    # CIF schedule dates and times are UK local time; feed timestamps are UTC.
+    UK_TZ: datetime.tzinfo = ZoneInfo("Europe/London")
+except Exception:  # zoneinfo or tzdata unavailable: degrade to the previous UTC behaviour
+    UK_TZ = datetime.timezone.utc
+
 T = TypeVar("T")
+
+
+def uk_date_from_ms(epoch_ms: int) -> datetime.date:
+    """Return the UK calendar date for an epoch-millisecond timestamp."""
+    return datetime.datetime.fromtimestamp(epoch_ms / 1000, tz=UK_TZ).date()
+
+
+def uk_today() -> datetime.date:
+    """Return today's UK calendar date."""
+    return datetime.datetime.now(UK_TZ).date()
+
+
+def service_date_from_train_id(train_id: str, observed: datetime.date) -> Optional[datetime.date]:
+    """Resolve the activation date of a TRUST train_id (AABBBBCDEE; EE is the day of month).
+
+    A train that crosses midnight is observed on a later date than it was activated, so the
+    candidate closest to the observation date is returned (never later than it).
+    """
+    text = (train_id or "").strip()
+    if len(text) != 10 or not text[8:].isdigit():
+        return None
+    day = int(text[8:])
+    for offset in (0, 1, 2):
+        candidate = observed - datetime.timedelta(days=offset)
+        if candidate.day == day:
+            return candidate
+    return None
 
 
 @dataclass(frozen=True)
@@ -74,7 +109,7 @@ def planned_datetime(
         return datetime.datetime.combine(
             service_day,
             datetime.time(hour=hour % 24, minute=minute),
-            tzinfo=datetime.timezone.utc,
+            tzinfo=UK_TZ,
         ) + datetime.timedelta(days=hour // 24)
     except (IndexError, TypeError, ValueError):
         return None

@@ -10,6 +10,119 @@ from pathlib import Path
 from nrod_railhub.database import RailDB
 
 
+def test_history_retention_preserves_recent_data_and_signal_parents(tmp_path):
+    db = RailDB(
+        str(tmp_path / "history.db"), enable_mapper=False,
+        retain_td_berth_days=5, retain_td_signal_days=5,
+        retain_sclass_observations_days=5, retain_mapper_observations_days=5,
+        retain_visualisation_days=5, retention_batch_size=2, retention_max_rows=20,
+    )
+    db.stop_retention()
+    try:
+        conn = db._conn
+        conn.execute("PRAGMA foreign_keys=ON")
+        now = int(time.time() * 1000)
+        old, recent = now - 10 * 86400000, now - 86400000
+        for ts in (old, recent):
+            conn.execute("INSERT INTO td_berth_events(ts_ms, ts_iso, msg_type) VALUES (?, 'time', 'CA')", (ts,))
+            conn.execute(
+                "INSERT INTO td_berth_movements(ts_ms, ts_iso, td_area, headcode, from_berth, to_berth, source_msg_type) "
+                "VALUES (?, 'time', 'EK', '2C90', '1', '2', 'CA')", (ts,),
+            )
+            conn.execute(
+                "INSERT INTO td_sclass_movement_observations("
+                "td_area,movement_event_id,movement_ts_ms,movement_ts_iso,headcode,from_berth,to_berth,"
+                "source_msg_type,change_event_id,change_ts_ms,change_ts_iso,address,bit,old_state,new_state,dt_ms,weight,evidence_json) "
+                "VALUES ('EK',?,?, 'time','2C90','1','2','CA',?,?, 'time','A',1,0,1,0,1,'{}')",
+                (ts, ts, ts, ts),
+            )
+        conn.execute("INSERT INTO td_state(td_area,headcode,last_time_ms) VALUES ('EK','2C90',?)", (old,))
+        parent = conn.execute_returning_id(
+            "INSERT INTO td_signal_events(ts_ms,ts_iso,msg_type) VALUES (?, 'time', 'SG')", (old,)
+        )
+        protected_parent = conn.execute_returning_id(
+            "INSERT INTO td_signal_events(ts_ms,ts_iso,msg_type) VALUES (?, 'time', 'SG')", (old,)
+        )
+        for ts, raw_id in ((old, parent), (recent, protected_parent)):
+            conn.execute(
+                "INSERT INTO td_signal_bytes(ts_ms,ts_iso,area_id,address_int,value_int,address,value,source_type,raw_message_id) "
+                "VALUES (?, 'time','EK',1,1,'01','01','SG',?)", (ts, raw_id),
+            )
+        conn.execute("CREATE TABLE berth_signal_observations(id INTEGER PRIMARY KEY, step_timestamp INTEGER, created_at_ts INTEGER)")
+        conn.executemany(
+            "INSERT INTO berth_signal_observations(step_timestamp,created_at_ts) VALUES (?,?)",
+            [(old, old), (None, old), (recent, recent)],
+        )
+        conn.execute("CREATE TABLE event(id INTEGER PRIMARY KEY, created_at TEXT)")
+        conn.execute("CREATE TABLE route_inference_runs(id INTEGER PRIMARY KEY, started_at TEXT)")
+        for table, column in (("event", "created_at"), ("route_inference_runs", "started_at")):
+            conn.executemany(
+                f"INSERT INTO {table}({column}) VALUES (?)",
+                [("2000-01-01T00:00:00Z",), ("2999-01-01T00:00:00Z",)],
+            )
+        conn.commit()
+
+        result = db.purge_old_data()
+
+        assert result["td_berth"] == 2
+        assert result["td_signal"] == 2
+        assert result["sclass_observations"] == 1
+        assert result["mapper_observations"] == 2
+        assert result["visualisation"] == 2
+        assert conn.execute("SELECT id FROM td_signal_events").fetchone()[0] == protected_parent
+        assert conn.execute("SELECT COUNT(*) FROM td_state").fetchone()[0] == 1
+        for table in ("td_berth_events", "td_berth_movements", "td_signal_bytes",
+                      "td_sclass_movement_observations", "berth_signal_observations", "event",
+                      "route_inference_runs"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_retention_limits_each_category_and_can_disable_history(tmp_path):
+    db = RailDB(str(tmp_path / "limit.db"), enable_mapper=False, retain_trust_days=1,
+                retain_td_berth_days=1, retain_td_signal_days=0,
+                retention_batch_size=2, retention_max_rows=3)
+    db.stop_retention()
+    try:
+        old = int(time.time() * 1000) - 2 * 86400000
+        for i in range(5):
+            db._conn.execute("INSERT INTO td_berth_events(ts_ms,ts_iso,msg_type) VALUES (?, 'time', 'CA')", (old,))
+            db._conn.execute("INSERT INTO trust_messages(train_id,created_at_ts) VALUES (?,?)", (str(i), old))
+        db._conn.execute("INSERT INTO td_signal_events(ts_ms,ts_iso,msg_type) VALUES (?, 'time', 'SG')", (old,))
+        db._conn.commit()
+        result = db.purge_old_data()
+        assert result["td_berth"] == result["trust_messages"] == 3
+        assert result["td_signal"] == 0
+        assert db._conn.execute("SELECT COUNT(*) FROM td_berth_events").fetchone()[0] == 2
+        assert db._conn.execute("SELECT COUNT(*) FROM td_signal_events").fetchone()[0] == 1
+        assert db.purge_old_data()["td_berth"] == 2
+    finally:
+        db.close()
+
+
+def test_cif_retention_preserves_locations_for_newer_stp_variant(tmp_path):
+    db = RailDB(str(tmp_path / "cif.db"), enable_mapper=False, retain_cif_days=1)
+    db.stop_retention()
+    try:
+        old = int(time.time() * 1000) - 2 * 86400000
+        recent = int(time.time() * 1000)
+        db._conn.executemany(
+            "INSERT INTO cif_schedules(uid,schedule_start_date,CIF_stp_indicator,created_at_ts) VALUES (?,?,?,?)",
+            [("U1", "2026-01-01", "P", old), ("U1", "2026-01-01", "O", recent),
+             ("U2", "2026-01-01", None, old)],
+        )
+        db._conn.execute(
+            "INSERT INTO cif_schedule_locations(uid,schedule_start_date,segment_index,location_index) VALUES ('U1','2026-01-01',0,0)"
+        )
+        db._conn.commit()
+        assert db.purge_old_data()["cif_schedules"] == 2
+        assert db._conn.execute("SELECT COUNT(*) FROM cif_schedule_locations").fetchone()[0] == 1
+        assert db._conn.execute("SELECT CIF_stp_indicator FROM cif_schedules").fetchone()[0] == "O"
+    finally:
+        db.close()
+
+
 def test_purge_trust_messages():
     """Test purging old trust_messages."""
     # Create temporary database

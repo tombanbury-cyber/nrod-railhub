@@ -62,6 +62,42 @@ the `__PK__`, `__NOW_ISO__` and `__NOW_MS__` schema tokens, which each provider
 renders natively. SQLite-only features (`PRAGMA`, `executescript`, `lastrowid`,
 `INSERT OR ...`) are not used on the PostgreSQL path.
 
+## Data retention
+
+The application checks retention hourly by default. Existing `retain_trust_days`,
+`retain_vstp_days` and `retain_cif_days` settings continue to control TRUST
+messages and schedule headers/locations; they are disabled when unset. The new
+settings below each default to **28 days**, including for existing configs:
+
+| YAML setting | Historical data |
+|---|---|
+| `retain_td_berth_days` | TD berth events and movements |
+| `retain_td_signal_days` | TD signal events, signal bytes and S-class changes |
+| `retain_sclass_observations_days` | S-class movement observations |
+| `retain_mapper_observations_days` | Berth/signal mapper observations |
+| `retain_visualisation_days` | Visualisation events and route inference runs, where present |
+
+Set a new setting to `0` to disable its cleanup. Each setting also has a
+hyphenated CLI equivalent. Current state, reference data, aggregate scores,
+topology, and manually reviewed mappings are not purged. Aggregate scores may
+include evidence that has since expired; rebuilding
+them uses only the history still available.
+
+`retention_batch_size` controls transaction size (default 1,000), and
+`retention_max_rows` limits deletions to 200,000 rows per category per check by
+default. For CIF/VSTP the limit counts schedule headers; their associated
+locations are deleted with them. Catching up an existing backlog can take many
+checks. The Settings page's manual purge applies only to TRUST and VSTP; the new
+categories are cleaned by the background worker after restart.
+
+On the first cleanup, retention builds timestamp indexes; PostgreSQL builds
+them concurrently, which still consumes I/O and disk space, while SQLite index
+creation can block writes. Ensure adequate free space and monitor database
+load and WAL before restarting an existing deployment. Interrupted PostgreSQL
+index builds can leave an invalid index: the worker logs an error and requires
+an operator to repair it before retrying. Normal PostgreSQL vacuum makes deleted
+space reusable but does not usually return it to the operating system.
+
 ## Limitations
 
 * **Switching providers does not move data.** There is no SQLite-to-PostgreSQL

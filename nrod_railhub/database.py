@@ -9,6 +9,7 @@ import json
 import pathlib
 import threading
 import time
+from datetime import datetime, timezone
 from statistics import median, pvariance
 from typing import Optional, Any, Dict, List, Tuple
 
@@ -41,6 +42,12 @@ class RailDB:
         retention_check_interval_s: int = 3600,
         retention_batch_size: int = 1000,
         save_raw_json: bool = True,
+        retain_td_berth_days: Optional[int] = None,
+        retain_td_signal_days: Optional[int] = None,
+        retain_sclass_observations_days: Optional[int] = None,
+        retain_mapper_observations_days: Optional[int] = None,
+        retain_visualisation_days: Optional[int] = None,
+        retention_max_rows: int = 200000,
     ) -> None:
         """Initialize RailDB.
         
@@ -54,6 +61,12 @@ class RailDB:
             retention_batch_size: Batch size for deletion (default 1000)
             save_raw_json: If True, saves raw JSON messages to database (default True)
         """
+        if retention_check_interval_s <= 0 or retention_batch_size <= 0 or retention_max_rows <= 0:
+            raise ValueError("Retention interval, batch size and maximum rows must be positive")
+        for days in (retain_td_berth_days, retain_td_signal_days, retain_sclass_observations_days,
+                     retain_mapper_observations_days, retain_visualisation_days):
+            if days is not None and (not isinstance(days, int) or isinstance(days, bool) or days < 0):
+                raise ValueError("History retention days must be a non-negative integer")
         self.path = path
         self._lock = threading.Lock()
         self._conn = connect(self.path, timeout=30.0)
@@ -81,6 +94,12 @@ class RailDB:
         self.retain_cif_days = retain_cif_days
         self.retention_check_interval_s = retention_check_interval_s
         self.retention_batch_size = retention_batch_size
+        self.retain_td_berth_days = retain_td_berth_days
+        self.retain_td_signal_days = retain_td_signal_days
+        self.retain_sclass_observations_days = retain_sclass_observations_days
+        self.retain_mapper_observations_days = retain_mapper_observations_days
+        self.retain_visualisation_days = retain_visualisation_days
+        self.retention_max_rows = retention_max_rows
         self._retention_thread: Optional[threading.Thread] = None
         self._retention_stop_event = threading.Event()
         
@@ -101,7 +120,9 @@ class RailDB:
             self._start_batch_processor()
         
         # Start retention thread if enabled
-        if retain_trust_days or retain_vstp_days or retain_cif_days:
+        if any((retain_trust_days, retain_vstp_days, retain_cif_days,
+                retain_td_berth_days, retain_td_signal_days, retain_sclass_observations_days,
+                retain_mapper_observations_days, retain_visualisation_days)):
             self._start_retention_thread()
 
     # PostgreSQL forbids NULLs in primary keys, whereas SQLite (historically) allows them.
@@ -495,17 +516,19 @@ class RailDB:
             logger = get_logger("database.retention")
             logger.info(
                 f"Retention thread started: trust={self.retain_trust_days}d, "
-                f"vstp={self.retain_vstp_days}d, cif={self.retain_cif_days}d, interval={self.retention_check_interval_s}s"
+                f"vstp={self.retain_vstp_days}d, cif={self.retain_cif_days}d, "
+                f"td_berth={self.retain_td_berth_days}d, td_signal={self.retain_td_signal_days}d, "
+                f"sclass_observations={self.retain_sclass_observations_days}d, "
+                f"mapper_observations={self.retain_mapper_observations_days}d, "
+                f"visualisation={self.retain_visualisation_days}d, "
+                f"interval={self.retention_check_interval_s}s, max_rows={self.retention_max_rows}"
             )
             
             while not self._retention_stop_event.wait(self.retention_check_interval_s):
                 try:
-                    deleted = self.purge_old_data()
-                    if deleted['trust_messages'] > 0 or deleted['vstp_schedules'] > 0 or deleted['cif_schedules'] > 0:
-                        logger.info(
-                            f"Retention purge: deleted {deleted['trust_messages']} trust_messages, "
-                            f"{deleted['vstp_schedules']} vstp_schedules, {deleted['cif_schedules']} cif_schedules"
-                        )
+                    deleted = self.purge_old_data(stop_event=self._retention_stop_event)
+                    if any(deleted.values()):
+                        logger.info("Retention purge: %s", deleted)
                 except Exception as e:
                     logger.error(f"Retention worker error: {e}", exc_info=True)
         
@@ -633,7 +656,7 @@ class RailDB:
                     )
             return changes
 
-    def purge_old_data(self) -> dict:
+    def purge_old_data(self, *, stop_event: Optional[threading.Event] = None) -> dict:
         """
         Purge old trust_messages, vstp_schedules, and cif_schedules based on retention settings.
         
@@ -648,21 +671,139 @@ class RailDB:
         # Purge trust_messages
         if self.retain_trust_days and self.retain_trust_days > 0:
             cutoff_ms = now_ms - (self.retain_trust_days * 24 * 60 * 60 * 1000)
-            result['trust_messages'] = self._purge_trust_messages(cutoff_ms, self.retention_batch_size)
+            result['trust_messages'] = self._purge_trust_messages(cutoff_ms, self.retention_batch_size, self.retention_max_rows, stop_event)
         
         # Purge vstp_schedules
         if self.retain_vstp_days and self.retain_vstp_days > 0:
             cutoff_ms = now_ms - (self.retain_vstp_days * 24 * 60 * 60 * 1000)
-            result['vstp_schedules'] = self._purge_vstp_schedules(cutoff_ms, self.retention_batch_size)
+            result['vstp_schedules'] = self._purge_vstp_schedules(cutoff_ms, self.retention_batch_size, self.retention_max_rows, stop_event)
         
         # Purge cif_schedules
         if self.retain_cif_days and self.retain_cif_days > 0:
             cutoff_ms = now_ms - (self.retain_cif_days * 24 * 60 * 60 * 1000)
-            result['cif_schedules'] = self._purge_cif_schedules(cutoff_ms, self.retention_batch_size)
+            result['cif_schedules'] = self._purge_cif_schedules(cutoff_ms, self.retention_batch_size, self.retention_max_rows, stop_event)
         
+        result.update(self._purge_historical_data(now_ms, stop_event))
+        return result
+
+    def _prepare_history_retention_indexes(self, stop_event: Optional[threading.Event]) -> None:
+        """Create retention indexes without holding the shared PostgreSQL connection."""
+        indexes = (
+            ("td_signal_bytes", "idx_retention_signal_bytes_ts", "ts_ms", self.retain_td_signal_days),
+            ("td_signal_bytes", "idx_retention_signal_bytes_parent", "raw_message_id", self.retain_td_signal_days),
+            ("td_sclass_movement_observations", "idx_retention_sclass_observations_ts", "movement_ts_ms", self.retain_sclass_observations_days),
+            ("berth_signal_observations", "idx_retention_mapper_observations_ts", "COALESCE(step_timestamp, created_at_ts)", self.retain_mapper_observations_days),
+            ("event", "idx_retention_visualisation_event_created", "created_at", self.retain_visualisation_days),
+            ("route_inference_runs", "idx_retention_inference_runs_started", "started_at", self.retain_visualisation_days),
+        )
+        conn = connect(self.path, timeout=30.0) if self.is_postgres else self._conn
+        try:
+            for table, index, column, days in indexes:
+                if stop_event and stop_event.is_set():
+                    break
+                if not days or days <= 0:
+                    continue
+                if self.is_postgres:
+                    exists = conn.table_exists(table)
+                else:
+                    with self._lock:
+                        exists = conn.table_exists(table)
+                if not exists:
+                    continue
+                if self.is_postgres:
+                    invalid = conn.execute(
+                        "SELECT NOT i.indisvalid FROM pg_index i "
+                        "JOIN pg_class c ON c.oid=i.indexrelid "
+                        "JOIN pg_namespace n ON n.oid=c.relnamespace "
+                        "WHERE n.nspname=current_schema() AND c.relname=?",
+                        (index,),
+                    ).fetchone()
+                    if invalid and invalid[0]:
+                        raise RuntimeError(f"Retention index {index} is invalid; repair it before retrying")
+                    conn.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index} ON {table} ({column})")
+                else:
+                    with self._lock, conn:
+                        conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({column})")
+        finally:
+            if self.is_postgres:
+                conn.close()
+
+    def _purge_historical_data(self, now_ms: int, stop_event: Optional[threading.Event]) -> dict:
+        """Delete a bounded number of old rows per history category."""
+        categories = (
+            ("td_berth", self.retain_td_berth_days, (
+                ("td_berth_events", "ts_ms", False),
+                ("td_berth_movements", "ts_ms", False),
+            )),
+            ("td_signal", self.retain_td_signal_days, (
+                ("td_signal_bytes", "ts_ms", False),
+                ("td_signal_events", "ts_ms", False),
+                ("td_sclass_changes", "ts_ms", False),
+            )),
+            ("sclass_observations", self.retain_sclass_observations_days, (
+                ("td_sclass_movement_observations", "movement_ts_ms", False),
+            )),
+            ("mapper_observations", self.retain_mapper_observations_days, (
+                ("berth_signal_observations", "step_timestamp", False),
+            )),
+            ("visualisation", self.retain_visualisation_days, (
+                ("event", "created_at", True),
+                ("route_inference_runs", "started_at", True),
+            )),
+        )
+        self._prepare_history_retention_indexes(stop_event)
+        result = {}
+        for category, days, tables in categories:
+            deleted = 0
+            if days and days > 0 and not (stop_event and stop_event.is_set()):
+                cutoff_ms = now_ms - days * 24 * 60 * 60 * 1000
+                for table, column, text_timestamp in tables:
+                    if deleted >= self.retention_max_rows:
+                        break
+                    with self._lock:
+                        exists = self._conn.table_exists(table)
+                    if not exists:
+                        continue
+                    cutoff = (
+                        datetime.fromtimestamp(cutoff_ms / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+                        if text_timestamp else cutoff_ms
+                    )
+                    while deleted < self.retention_max_rows:
+                        if stop_event and stop_event.is_set():
+                            break
+                        batch = min(self.retention_batch_size, self.retention_max_rows - deleted)
+                        parent_guard = (
+                            " AND NOT EXISTS (SELECT 1 FROM td_signal_bytes b WHERE b.raw_message_id=t.id)"
+                            if table == "td_signal_events" else ""
+                        )
+                        timestamp_sql = (
+                            "COALESCE(t.step_timestamp, t.created_at_ts)"
+                            if table == "berth_signal_observations" else f"t.{column}"
+                        )
+                        with self._lock, self._conn:
+                            rows = self._conn.execute(
+                                f"SELECT t.id FROM {table} t WHERE {timestamp_sql} < ?{parent_guard} "
+                                f"ORDER BY {timestamp_sql}, t.id LIMIT ?",
+                                (cutoff, batch),
+                            ).fetchall()
+                            if not rows:
+                                break
+                            ids = [row[0] for row in rows]
+                            placeholders = ",".join("?" for _ in ids)
+                            cursor = self._conn.execute(
+                                f"DELETE FROM {table} WHERE id IN ({placeholders})", ids,
+                            )
+                            deleted += cursor.rowcount
+                        if len(rows) == batch:
+                            if stop_event:
+                                stop_event.wait(0.1)
+                            else:
+                                time.sleep(0.1)
+            result[category] = deleted
         return result
     
-    def _purge_trust_messages(self, cutoff_ms: int, batch_size: int) -> int:
+    def _purge_trust_messages(self, cutoff_ms: int, batch_size: int, max_rows: Optional[int] = None,
+                              stop_event: Optional[threading.Event] = None) -> int:
         """
         Purge trust_messages older than cutoff_ms in batches.
         
@@ -675,13 +816,15 @@ class RailDB:
         """
         total_deleted = 0
         
-        while True:
+        while max_rows is None or total_deleted < max_rows:
+            if stop_event and stop_event.is_set():
+                break
             with self._lock, self._conn:
                 cursor = self._conn.cursor()
                 # Select IDs to delete
                 cursor.execute(
                     "SELECT id FROM trust_messages WHERE created_at_ts < ? LIMIT ?",
-                    (cutoff_ms, batch_size)
+                    (cutoff_ms, min(batch_size, max_rows - total_deleted) if max_rows is not None else batch_size)
                 )
                 ids = [row[0] for row in cursor.fetchall()]
                 
@@ -694,13 +837,16 @@ class RailDB:
                 deleted = cursor.rowcount
                 total_deleted += deleted
                 
-                # Small sleep to avoid starving other operations
-                if deleted >= batch_size:
+            if deleted >= batch_size:
+                if stop_event:
+                    stop_event.wait(0.1)
+                else:
                     time.sleep(0.1)
         
         return total_deleted
     
-    def _purge_vstp_schedules(self, cutoff_ms: int, batch_size: int) -> int:
+    def _purge_vstp_schedules(self, cutoff_ms: int, batch_size: int, max_rows: Optional[int] = None,
+                              stop_event: Optional[threading.Event] = None) -> int:
         """
         Purge vstp_schedules (and locations) older than cutoff_ms in batches.
         
@@ -713,13 +859,15 @@ class RailDB:
         """
         total_deleted = 0
         
-        while True:
+        while max_rows is None or total_deleted < max_rows:
+            if stop_event and stop_event.is_set():
+                break
             with self._lock, self._conn:
                 cursor = self._conn.cursor()
                 # Select schedule keys to delete
                 cursor.execute(
                     "SELECT uid, schedule_start_date FROM vstp_schedules WHERE created_at_ts < ? LIMIT ?",
-                    (cutoff_ms, batch_size)
+                    (cutoff_ms, min(batch_size, max_rows - total_deleted) if max_rows is not None else batch_size)
                 )
                 keys = cursor.fetchall()
                 
@@ -743,13 +891,16 @@ class RailDB:
                 deleted = len(keys)
                 total_deleted += deleted
                 
-                # Small sleep to avoid starving other operations
-                if deleted >= batch_size:
+            if deleted >= batch_size:
+                if stop_event:
+                    stop_event.wait(0.1)
+                else:
                     time.sleep(0.1)
         
         return total_deleted
     
-    def _purge_cif_schedules(self, cutoff_ms: int, batch_size: int) -> int:
+    def _purge_cif_schedules(self, cutoff_ms: int, batch_size: int, max_rows: Optional[int] = None,
+                             stop_event: Optional[threading.Event] = None) -> int:
         """
         Purge cif_schedules (and locations) older than cutoff_ms in batches.
         
@@ -762,38 +913,44 @@ class RailDB:
         """
         total_deleted = 0
         
-        while True:
+        while max_rows is None or total_deleted < max_rows:
+            if stop_event and stop_event.is_set():
+                break
             with self._lock, self._conn:
                 cursor = self._conn.cursor()
                 # Select schedule keys to delete
                 cursor.execute(
                     "SELECT uid, schedule_start_date, CIF_stp_indicator FROM cif_schedules WHERE created_at_ts < ? LIMIT ?",
-                    (cutoff_ms, batch_size)
+                    (cutoff_ms, min(batch_size, max_rows - total_deleted) if max_rows is not None else batch_size)
                 )
                 keys = cursor.fetchall()
                 
                 if not keys:
                     break
                 
-                # Delete locations first (foreign key semantics)
-                for uid, start_date, stp in keys:
-                    cursor.execute(
-                        "DELETE FROM cif_schedule_locations WHERE uid=? AND schedule_start_date=?",
-                        (uid, start_date)
-                    )
-                
                 # Delete schedule headers
                 for uid, start_date, stp in keys:
                     cursor.execute(
-                        "DELETE FROM cif_schedules WHERE uid=? AND schedule_start_date=? AND CIF_stp_indicator=?",
-                        (uid, start_date, stp)
+                        "DELETE FROM cif_schedules WHERE uid=? AND schedule_start_date=? "
+                        "AND (CIF_stp_indicator=? OR (CIF_stp_indicator IS NULL AND CAST(? AS TEXT) IS NULL))",
+                        (uid, start_date, stp, stp)
+                    )
+
+                # Locations are shared by all STP variants for the same UID and date.
+                for uid, start_date, stp in keys:
+                    cursor.execute(
+                        "DELETE FROM cif_schedule_locations WHERE uid=? AND schedule_start_date=? "
+                        "AND NOT EXISTS (SELECT 1 FROM cif_schedules WHERE uid=? AND schedule_start_date=?)",
+                        (uid, start_date, uid, start_date)
                     )
                 
                 deleted = len(keys)
                 total_deleted += deleted
                 
-                # Small sleep to avoid starving other operations
-                if deleted >= batch_size:
+            if deleted >= batch_size:
+                if stop_event:
+                    stop_event.wait(0.1)
+                else:
                     time.sleep(0.1)
         
         return total_deleted
@@ -1620,7 +1777,7 @@ class RailDB:
                 # Propagate exception to caller so caller can log
                 raise
 
-    def insert_cif_schedule(self, cif_record: dict, toc_code: str) -> bool:
+    def insert_cif_schedule(self, cif_record: dict, toc_code: str, store_raw: Optional[bool] = None) -> bool:
         """
         Persist CIF schedule from downloaded TOC schedule file into cif_schedules + cif_schedule_locations.
         
@@ -1632,6 +1789,8 @@ class RailDB:
         Args:
             cif_record: Dictionary containing schedule data (typically from "JsonScheduleV1" key)
             toc_code: 2-character TOC code for this schedule (e.g., 'SE', 'GW')
+            store_raw: Override whether raw JSON is stored (default: the database's save_raw_json
+                setting); bulk imports pass False to keep the table small
         """
         # CIF schedules always have a single segment (business rule)
         CIF_SINGLE_SEGMENT_INDEX = 0
@@ -1673,7 +1832,8 @@ class RailDB:
         if not uid or not schedule_start_date:
             return False
         
-        raw_compact = json.dumps(cif_record, separators=(',',':'), sort_keys=True) if self.save_raw_json else None
+        keep_raw = self.save_raw_json if store_raw is None else store_raw
+        raw_compact = json.dumps(cif_record, separators=(',',':'), sort_keys=True) if keep_raw else None
         # Fingerprint covers the record and toc_code, so changes to either force an update
         fingerprint = hashlib.sha256(
             json.dumps(
@@ -1694,7 +1854,16 @@ class RailDB:
                     (uid, schedule_start_date, CIF_stp_indicator),
                 ).fetchone()
                 if existing and existing[0] == fingerprint:
-                    return True
+                    if not schedule_location:
+                        return True
+                    # Stops are keyed by (uid, start date), so another STP variant may have
+                    # removed them; only skip when they are still present.
+                    has_locations = cur.execute(
+                        "SELECT 1 FROM cif_schedule_locations WHERE uid=? AND schedule_start_date=? LIMIT 1",
+                        (uid, schedule_start_date),
+                    ).fetchone()
+                    if has_locations:
+                        return True
 
                 # Upsert schedule header (replace the existing row, resetting created_at_*)
                 cur.execute(
@@ -1744,11 +1913,13 @@ class RailDB:
                     ),
                 )
                 
-                # Delete old location rows if replacing
-                cur.execute(
-                    "DELETE FROM cif_schedule_locations WHERE uid=? AND schedule_start_date=?",
-                    (uid, schedule_start_date)
-                )
+                # Replace stop rows only when this record has stops: cancellation (C) records
+                # have none and share (uid, start date) with the schedule they cancel.
+                if schedule_location:
+                    cur.execute(
+                        "DELETE FROM cif_schedule_locations WHERE uid=? AND schedule_start_date=?",
+                        (uid, schedule_start_date)
+                    )
                 
                 # Insert location rows
                 for loc_index, loc in enumerate(schedule_location):
@@ -1807,6 +1978,174 @@ class RailDB:
                 return False
         return True
 
+
+    def load_cif_schedules_for_matching(
+        self,
+        on_or_after: str,
+        headcode: Optional[str] = None,
+        uid: Optional[str] = None,
+    ) -> list[dict]:
+        """Return non-cancellation CIF schedules ending on/after a date, with their stops.
+
+        Each dict holds header fields plus ``locations`` (dicts of raw persisted times).
+        """
+        conditions = [
+            "s.cif_stp_indicator <> 'C'",
+            "s.cif_headcode IS NOT NULL",
+            "s.cif_headcode <> ''",
+            "(s.schedule_end_date IS NULL OR s.schedule_end_date >= ?)",
+        ]
+        params: list[Any] = [on_or_after]
+        if headcode:
+            conditions.append("s.cif_headcode = ?")
+            params.append(headcode)
+        if uid:
+            conditions.append("s.uid = ?")
+            params.append(uid)
+        where = " AND ".join(conditions)
+
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                f"""
+                SELECT s.uid, s.schedule_start_date, s.schedule_end_date, s.schedule_days_runs,
+                       s.cif_stp_indicator, s.cif_headcode, s.cif_train_category,
+                       s.cif_power_type, s.cif_train_service_code
+                FROM cif_schedules s
+                WHERE {where}
+                """,
+                params,
+            )
+            headers = cur.fetchall()
+            cur.execute(
+                f"""
+                SELECT l.uid, l.schedule_start_date, l.tiploc,
+                       l.public_arrival_time, l.scheduled_arrival_time,
+                       l.public_departure_time, l.scheduled_departure_time,
+                       l.scheduled_pass_time
+                FROM cif_schedule_locations l
+                WHERE EXISTS (
+                    SELECT 1 FROM cif_schedules s
+                    WHERE s.uid = l.uid AND s.schedule_start_date = l.schedule_start_date
+                      AND {where}
+                )
+                ORDER BY l.uid, l.schedule_start_date, l.location_index
+                """,
+                params,
+            )
+            location_rows = cur.fetchall()
+
+        locations_by_key: dict[tuple[str, str], list[dict]] = {}
+        for row in location_rows:
+            locations_by_key.setdefault((row[0], row[1]), []).append({
+                "tiploc": (row[2] or "").strip(),
+                "public_arrival": row[3],
+                "arrival": row[4],
+                "public_departure": row[5],
+                "departure": row[6],
+                "pass": row[7],
+            })
+
+        return [
+            {
+                "uid": h[0] or "",
+                "start_date": h[1] or "",
+                "end_date": h[2] or "",
+                "days_run": (h[3] or "").strip(),
+                "stp_indicator": (h[4] or "").strip(),
+                "signalling_id": (h[5] or "").strip(),
+                "train_category": (h[6] or "").strip(),
+                "power_type": (h[7] or "").strip(),
+                "train_service_code": (h[8] or "").strip(),
+                "locations": locations_by_key.get((h[0], h[1]), []),
+            }
+            for h in headers
+        ]
+
+    def load_vstp_schedules_for_matching(
+        self,
+        on_or_after: str,
+        headcode: Optional[str] = None,
+    ) -> list[dict]:
+        """Return VSTP schedules ending on/after a date, with their stops."""
+        conditions = [
+            "(s.transaction_type IS NULL OR lower(s.transaction_type) <> 'delete')",
+            "s.signalling_id IS NOT NULL",
+            "s.signalling_id <> ''",
+            "(s.schedule_end_date IS NULL OR s.schedule_end_date = '' OR s.schedule_end_date >= ?)",
+        ]
+        params: list[Any] = [on_or_after]
+        if headcode:
+            conditions.append("s.signalling_id = ?")
+            params.append(headcode)
+        where = " AND ".join(conditions)
+
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                f"""
+                SELECT s.uid, s.schedule_start_date, s.schedule_end_date, s.schedule_days_runs,
+                       s.cif_stp_indicator, s.signalling_id, s.cif_train_category,
+                       s.cif_power_type, s.cif_train_service_code
+                FROM vstp_schedules s
+                WHERE {where}
+                """,
+                params,
+            )
+            headers = cur.fetchall()
+            cur.execute(
+                f"""
+                SELECT l.uid, l.schedule_start_date, l.tiploc,
+                       l.scheduled_arrival_time, l.scheduled_departure_time
+                FROM vstp_schedule_locations l
+                WHERE EXISTS (
+                    SELECT 1 FROM vstp_schedules s
+                    WHERE s.uid = l.uid AND s.schedule_start_date = l.schedule_start_date
+                      AND {where}
+                )
+                ORDER BY l.uid, l.schedule_start_date, l.segment_index, l.location_index
+                """,
+                params,
+            )
+            location_rows = cur.fetchall()
+
+        locations_by_key: dict[tuple[str, str], list[dict]] = {}
+        for row in location_rows:
+            locations_by_key.setdefault((row[0], row[1]), []).append({
+                "tiploc": (row[2] or "").strip(),
+                "arrival": row[3],
+                "departure": row[4],
+            })
+
+        return [
+            {
+                "uid": h[0] or "",
+                "start_date": h[1] or "",
+                "end_date": h[2] or "",
+                "days_run": (h[3] or "").strip(),
+                "stp_indicator": (h[4] or "").strip(),
+                "signalling_id": (h[5] or "").strip(),
+                "train_category": (h[6] or "").strip(),
+                "power_type": (h[7] or "").strip(),
+                "train_service_code": (h[8] or "").strip(),
+                "locations": locations_by_key.get((h[0], h[1]), []),
+            }
+            for h in headers
+        ]
+
+    def delete_vstp_schedule(self, uid: str, start_date: str) -> None:
+        """Remove a withdrawn or cancelled VSTP schedule and its stops."""
+        if not uid or not start_date:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM vstp_schedule_locations WHERE uid=? AND schedule_start_date=?",
+                (uid, start_date),
+            )
+            self._conn.execute(
+                "DELETE FROM vstp_schedules WHERE uid=? AND schedule_start_date=?",
+                (uid, start_date),
+            )
 
     def insert_cif_schedules_batch(self, cif_records: list[dict], toc_code: str) -> int:
         """Persist a batch of CIF schedules and return the number saved."""
@@ -2305,6 +2644,8 @@ class RailDB:
     def _ensure_td_operation_schema(self) -> None:
         """Add matched schedule metadata and operation classification to existing databases."""
         columns = set(self._conn.table_columns("td_state"))
+        # PostgreSQL returns lowercase column names; normalize for case-insensitive comparison
+        columns_lower = {c.lower() for c in columns}
         with self._lock, self._conn:
             for column in (
                 "CIF_train_category",
@@ -2315,7 +2656,7 @@ class RailDB:
                 "operation_confidence",
                 "operation_evidence",
             ):
-                if column not in columns:
+                if column.lower() not in columns_lower:
                     self._conn.execute(f"ALTER TABLE td_state ADD COLUMN {column} TEXT")
 
     def _ensure_td_signal_bytes_schema(self) -> None:

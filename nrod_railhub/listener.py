@@ -407,6 +407,12 @@ class Listener(stomp.ConnectionListener):
         if kind == "vstp":
             self._persist_vstp_work_item(work_item)
             return
+        if kind == "vstp_withdraw":
+            try:
+                self.db.delete_vstp_schedule(work_item.get("uid") or "", work_item.get("start_date") or "")
+            except Exception as e:
+                logger.warning(f"DB: failed to remove withdrawn VSTP uid={work_item.get('uid') or '?'}: {e!r}")
+            return
         if kind == "trust":
             self._persist_trust_work_item(work_item)
             return
@@ -673,6 +679,11 @@ class Listener(stomp.ConnectionListener):
               
                 vs = self.hv.upsert_vstp(item)
                 if not vs:
+                    withdrawn = self.hv.vstp_withdrawal(item)
+                    if withdrawn and self.db:
+                        self._queue_db_work(
+                            {"kind": "vstp_withdraw", "uid": withdrawn[0], "start_date": withdrawn[1]}
+                        )
                     continue
                     
                 uid = vs.uid
@@ -752,7 +763,7 @@ class Listener(stomp.ConnectionListener):
                                 "last_location": ts.last_location or "",
                                 "last_delay_min": ts.last_delay_min,
                             },
-                            "headcode": trust_headcode,
+                            "headcode": trust_headcode or ts.headcode or "",
                             "body": dict(body),
                         }
                     )

@@ -104,6 +104,33 @@ def test_parse_args_loads_toc_filter_from_config(monkeypatch, tmp_path):
     assert args.toc_filter == ['SE', 'SW']
 
 
+def test_parse_args_history_retention_defaults_and_disabled_setting(monkeypatch, tmp_path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(yaml.safe_dump({
+        'user': 'test@example.com', 'password': 'testpass', 'db_path': str(tmp_path / 'railhub.db'),
+        'retain_sclass_observations_days': 0, 'retention_max_rows': 500,
+    }))
+    monkeypatch.setattr('sys.argv', ['nrod_railhub', '--config', str(config_path)])
+    args = parse_args()
+    assert args.retain_sclass_observations_days == 0
+    assert args.retain_td_berth_days == 28
+    assert args.retain_td_signal_days == 28
+    assert args.retain_mapper_observations_days == 28
+    assert args.retain_visualisation_days == 28
+    assert args.retention_max_rows == 500
+
+
+def test_parse_args_rejects_negative_history_retention(monkeypatch, tmp_path):
+    config_path = tmp_path / 'config.yaml'
+    config_path.write_text(yaml.safe_dump({
+        'user': 'test@example.com', 'password': 'testpass', 'db_path': str(tmp_path / 'railhub.db'),
+        'retain_td_berth_days': -1,
+    }))
+    monkeypatch.setattr('sys.argv', ['nrod_railhub', '--config', str(config_path)])
+    with pytest.raises(SystemExit):
+        parse_args()
+
+
 def test_parse_args_loads_toc_td_areas_from_config(monkeypatch, tmp_path):
     """Test that configured TOC-TD area mappings are normalized."""
     config_path = tmp_path / 'config.yaml'

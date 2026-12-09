@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Most trains showed "Unknown" operation** because timetable enrichment rarely matched a schedule
+  - TRUST headcodes are now derived from `train_id` (characters 3-6), enabling the TRUST UID route to a schedule; `trust_state.headcode` is now persisted
+  - Persisted `cif_schedules` are loaded into the live matcher on demand (`HumanView.load_schedules_from_db`)
+  - `load_schedule_gz` no longer drops schedules that don't run on the startup weekday (e.g. Saturday-only trains after a weekday start)
+  - CIF cancellation (`C`) records no longer delete the stops of the schedule sharing their UID and start date, and unchanged records with missing stops are repaired on re-import
+  - TOCs in `toc_filter` without a per-TOC feed (freight, NR, test, ...) were silently skipped; they now trigger a background import of the all-TOC `schedule_cache` file into the database, and persisted schedules are loaded into the matcher per headcode on demand (`HumanView.schedule_db`) instead of being preloaded. The bulk import does not store raw JSON, to keep `cif_schedules` small
+  - Operation classification now covers the remaining CIF categories from the Open Rail Data wiki: trainload freight (`A0`, `B*`, `E0`), departmental (`D*`), light locomotives (`ZB`, `ZZ`), parcels/postal, bus and ship
+  - Schedule dates and planned times are now UK local time (CIF times are local; feeds are UTC), fixing an hour's offset during BST and the wrong date shortly after local midnight; `tzdata` added to requirements
+  - Trains running across midnight are matched against the schedule of their TRUST activation day (the day of month in `train_id`) rather than the observation date
+  - VSTP schedules persisted in `vstp_schedules` are reloaded per headcode after a restart, VSTP `schedule_days_runs` is now honoured, re-sent schedules replace the old copy, and VSTP deletes / body-less cancellations remove the schedule from memory and the database
+
 ### Added
 - **Optional PostgreSQL database provider** alongside the default SQLite backend
   - New `db_provider` / `db_url` config keys and `--db-provider` / `--db-url` CLI options (CLI overrides YAML)

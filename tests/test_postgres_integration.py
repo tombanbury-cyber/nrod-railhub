@@ -156,6 +156,64 @@ def test_retention_purge_uses_postgres_safe_sql(db):
     assert _scalar(db, "SELECT COUNT(*) FROM trust_messages") == 0
 
 
+def test_history_retention_on_postgres(db):
+    old_ms = int(time.time() * 1000) - 10 * 24 * 3600 * 1000
+    recent_ms = int(time.time() * 1000)
+    db.retain_td_signal_days = 5
+    db.retain_sclass_observations_days = 5
+    db.retain_mapper_observations_days = 5
+    db.retention_batch_size = 1
+    db.retention_max_rows = 2
+    db.ensure_mapper_schema()
+    parent = db._conn.execute_returning_id(
+        "INSERT INTO td_signal_events(ts_ms,ts_iso,msg_type) VALUES (?, 'time', 'SG')",
+        (old_ms,),
+    )
+    db._conn.execute(
+        "INSERT INTO td_signal_bytes(ts_ms,ts_iso,area_id,address_int,value_int,address,value,source_type,raw_message_id) "
+        "VALUES (?, 'time','EK',1,1,'01','01','SG',?)",
+        (old_ms, parent),
+    )
+    for ts in (old_ms, recent_ms):
+        db._conn.execute(
+            "INSERT INTO td_sclass_movement_observations("
+            "td_area,movement_event_id,movement_ts_ms,movement_ts_iso,headcode,from_berth,to_berth,"
+            "source_msg_type,change_event_id,change_ts_ms,change_ts_iso,address,bit,old_state,new_state,dt_ms,weight,evidence_json) "
+            "VALUES ('EK',?,?, 'time','2C90','1','2','CA',?,?, 'time','A',1,0,1,0,1,'{}')",
+            (ts, ts, ts, ts),
+        )
+    db._conn.execute(
+        "INSERT INTO berth_signal_observations(td_area, address, dt_ms, weight, created_at_ts) "
+        "VALUES ('EK', 'A', 0, 1, ?)",
+        (old_ms,),
+    )
+
+    deleted = db.purge_old_data()
+
+    assert deleted["td_signal"] == 2
+    assert deleted["sclass_observations"] == 1
+    assert deleted["mapper_observations"] == 1
+    assert _scalar(db, "SELECT COUNT(*) FROM td_signal_events") == 0
+    assert _scalar(db, "SELECT COUNT(*) FROM td_signal_bytes") == 0
+    assert _scalar(db, "SELECT COUNT(*) FROM td_sclass_movement_observations") == 1
+    assert _scalar(db, "SELECT COUNT(*) FROM pg_indexes WHERE schemaname=current_schema() "
+                   "AND indexname='idx_retention_sclass_observations_ts'") == 1
+
+
+def test_cif_retention_preserves_other_stp_locations_on_postgres(db):
+    old_ms = int(time.time() * 1000) - 10 * 24 * 3600 * 1000
+    db._conn.executemany(
+        "INSERT INTO cif_schedules(uid,schedule_start_date,CIF_stp_indicator,created_at_ts) VALUES (?,?,?,?)",
+        [("U1", "2026-01-01", "P", old_ms), ("U1", "2026-01-01", "O", int(time.time() * 1000))],
+    )
+    db._conn.execute(
+        "INSERT INTO cif_schedule_locations(uid,schedule_start_date,segment_index,location_index) VALUES ('U1','2026-01-01',0,0)"
+    )
+    db.retain_cif_days = 5
+    assert db.purge_old_data()["cif_schedules"] == 1
+    assert _scalar(db, "SELECT COUNT(*) FROM cif_schedule_locations") == 1
+
+
 def test_reference_data_toc_and_upserts_are_idempotent(db):
     corpus = [
         {"TIPLOC": "CLPHMJC", "STANOX": "87701", "3ALPHA": "CLJ", "NLC": "1234", "NLCDESC": "CLAPHAM JUNCTION"},

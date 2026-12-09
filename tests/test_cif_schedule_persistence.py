@@ -432,3 +432,69 @@ def test_cif_fingerprint_migration_old_schema(tmp_path):
     assert db.insert_cif_schedule(_dedup_record(), "SE")
     assert _loc_ids(db_path) == before
     db.close()
+
+
+def test_cif_cancellation_does_not_remove_schedule_stops(tmp_path):
+    """A C record shares (uid, start date) with its permanent schedule but has no stops."""
+    db_path = str(tmp_path / "cancel.db")
+    db = RailDB(db_path, save_raw_json=False)
+    cancellation = {
+        "CIF_train_uid": "C99999",
+        "schedule_start_date": "2026-02-11",
+        "schedule_end_date": "2026-02-11",
+        "CIF_stp_indicator": "C",
+    }
+
+    assert db.insert_cif_schedule(_dedup_record(), "SE")
+    assert db.insert_cif_schedule(cancellation, "SE")
+    assert len(_loc_ids(db_path)) == 2
+
+    # Stops already lost to an earlier import are restored when the unchanged record reappears.
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM cif_schedule_locations WHERE uid='C99999'")
+    conn.commit()
+    conn.close()
+    assert db.insert_cif_schedule(_dedup_record(), "SE")
+    assert len(_loc_ids(db_path)) == 2
+    db.close()
+
+
+def test_import_all_toc_schedules_saves_only_unexpired_records(tmp_path):
+    """The all-TOC import keeps live records under their ATOC code and skips expired/deleted ones."""
+    import argparse
+    import gzip
+    import json
+
+    from nrod_railhub.cli import import_all_toc_schedules
+
+    def record(uid, end, transaction="Create", atoc="DB"):
+        rec = _dedup_record()
+        rec.update({
+            "CIF_train_uid": uid,
+            "schedule_end_date": end,
+            "transaction_type": transaction,
+            "atoc_code": atoc,
+        })
+        return {"JsonScheduleV1": rec}
+
+    path = tmp_path / "all.json.gz"
+    lines = [
+        {"JsonTimetableV1": {"classification": "public"}},
+        record("LIVE01", "2099-12-31"),
+        record("OLD001", "2020-01-01"),
+        record("DEL001", "2099-12-31", transaction="Delete"),
+    ]
+    with gzip.open(path, "wt", encoding="utf-8") as gz:
+        gz.write("\n".join(json.dumps(line) for line in lines) + "\n")
+
+    db = RailDB(str(tmp_path / "all.db"), save_raw_json=False)
+    args = argparse.Namespace(schedule_cache=str(path), schedule_refresh=False)
+    assert import_all_toc_schedules(args, db) == 1
+    db.close()
+
+    conn = sqlite3.connect(str(tmp_path / "all.db"))
+    try:
+        rows = conn.execute("SELECT uid, toc_code FROM cif_schedules").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("LIVE01", "DB")]
