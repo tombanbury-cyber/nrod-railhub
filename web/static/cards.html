@@ -67,7 +67,7 @@
   </div>
 </div>
 <script>
-const API = '';
+const API = location.pathname.replace(/\/cards\/?$/, '');  // '' unless a proxy adds a subpath
 let chosen = null;      // {sequence, method, confidence, evidence}
 let editingId = null;
 let candidates = [];

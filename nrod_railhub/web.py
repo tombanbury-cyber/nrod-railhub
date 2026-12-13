@@ -9,6 +9,7 @@ simple and inline to avoid adding new dependencies.
 
 from __future__ import annotations
 
+import re
 import time
 import json
 import yaml
@@ -64,8 +65,31 @@ def _retention_form_error() -> Optional[str]:
     return None
 
 
-def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = None, log_queue: Optional["queue.Queue[str]"] = None) -> None:
+_PREFIX_RE = re.compile(r"(?:/[A-Za-z0-9_-]+)+")
+_ROOT_LINK_RE = re.compile(r"""((?:href|src|action)=["']|fetch\(["'])/(?!/)""")
+
+
+def _add_url_prefix(response):
+    """Re-root links when a reverse proxy serves the dashboard under a subpath.
+
+    The proxy sends the subpath in X-Forwarded-Prefix; without it nothing changes.
+    """
+    prefix = request.headers.get("X-Forwarded-Prefix", "").rstrip("/")
+    if not _PREFIX_RE.fullmatch(prefix):
+        return response
+    location = response.headers.get("Location", "")
+    if location.startswith("/") and not location.startswith("//"):
+        response.headers["Location"] = prefix + location
+    if response.mimetype == "text/html" and not response.is_streamed:
+        page = response.get_data(as_text=True)
+        response.set_data(_ROOT_LINK_RE.sub(lambda m: f"{m.group(1)}{prefix}/", page))
+    return response
+
+
+def create_app(db_path: str, config_path: Optional[str] = None) -> Flask:
+    """Build the dashboard app without starting a server (used by gunicorn)."""
     app = Flask(__name__)
+    app.after_request(_add_url_prefix)
     if not is_postgres_target(db_path):
         db_path = str(pathlib.Path(db_path).expanduser())
     conn = connect(db_path, named_rows=True)
@@ -4063,6 +4087,12 @@ filterInput.addEventListener('input', updateFilter);
         body.append("</form>")
         
         return render_page("Settings - NR RailHub", body, active="config")
+
+    return app
+
+
+def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = None, log_queue: Optional["queue.Queue[str]"] = None) -> None:
+    app = create_app(db_path, config_path)
 
     # Configure werkzeug logging to suppress console output in interactive mode
     if log_queue is not None:
