@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Signals page took minutes on large databases**: removed an unused `MAX(change_ts_ms)` lookup that scanned all of `td_sclass_movement_observations`
 - **Most trains showed "Unknown" operation** because timetable enrichment rarely matched a schedule
   - TRUST headcodes are now derived from `train_id` (characters 3-6), enabling the TRUST UID route to a schedule; `trust_state.headcode` is now persisted
   - Persisted `cif_schedules` are loaded into the live matcher on demand (`HumanView.load_schedules_from_db`)

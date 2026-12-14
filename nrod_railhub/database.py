@@ -3774,14 +3774,6 @@ class RailDB:
                     (SELECT COUNT(DISTINCT td_area) FROM td_sclass_movement_scores) AS area_count
                 """
             ).fetchone()
-            latest = cursor.execute(
-                """
-                SELECT
-                    COALESCE(MAX(movement_ts_ms), 0) AS last_movement_ts,
-                    COALESCE(MAX(change_ts_ms), 0) AS last_change_ts
-                FROM td_sclass_movement_observations
-                """
-            ).fetchone()
             return {
                 "config": config,
                 "observation_count": counts[0],
@@ -3789,8 +3781,6 @@ class RailDB:
                 "movement_count": counts[2],
                 "change_count": counts[3],
                 "area_count": counts[4],
-                "last_movement_ts_ms": latest[0],
-                "last_change_ts_ms": latest[1],
             }
 
     def populate_corpus_data(self, corpus_data: list[dict]) -> int:
