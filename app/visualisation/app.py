@@ -411,6 +411,7 @@ def _render_admin_page(layout_rows: list[Any], counts: Optional[dict[str, dict[s
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>Visualisation admin</title>
   <link rel="stylesheet" href="/static/admin.css" />
+  <script src="/static/theme.js"></script>
 </head>
 <body>
 <main>
@@ -424,6 +425,7 @@ def _render_admin_page(layout_rows: list[Any], counts: Optional[dict[str, dict[s
       <button type="button" class="secondary" id="import-layout-button">Import layout JSON</button>
       <input type="file" id="import-layout-file" accept="application/json,.json" hidden />
       <button type="button" class="secondary" id="open-import">Import berths from headcode chain</button>
+      <button type="button" class="ghost" data-theme-toggle>Toggle theme</button>
     </div>
   </div>
   <div id="admin-status" class="status-message" role="alert"></div>
@@ -458,7 +460,7 @@ def _render_add_control(key: str, label: str, variants: tuple[str, ...], disable
         '<span class="add-control" role="group" aria-label="Add {lc}">'
         '<label for="add-{key}-type">{label} type</label>'
         '<select id="add-{key}-type"{dis}>{options}</select>'
-        '<button type="button" id="add-{key}"{dis}>Add {lc}</button>'
+        '<button type="button" class="secondary" id="add-{key}"{dis}>Add {lc}</button>'
         "</span>"
     ).format(lc=esc(label.lower()), key=key, label=esc(label), dis=disabled_attr, options=options)
 
@@ -568,11 +570,17 @@ def _render_layout_page(layout_id: Optional[str]) -> str:
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>{title} – Visualisation admin</title>
   <link rel="stylesheet" href="/static/admin.css" />
+  <script src="/static/theme.js"></script>
 </head>
 <body data-mode="{mode}"{lid_attr}>
 <main>
-  <p><a href="/admin">← All layouts</a></p>
-  <h1>{title}</h1>
+  <div class="section-head">
+    <div>
+      <p><a class="button outline sm" href="/admin">← All layouts</a></p>
+      <h1>{title}</h1>
+    </div>
+    <button type="button" class="ghost" data-theme-toggle>Toggle theme</button>
+  </div>
   <section aria-labelledby="settings-heading">
     <h2 id="settings-heading">Layout settings</h2>
     <form id="layout-form">

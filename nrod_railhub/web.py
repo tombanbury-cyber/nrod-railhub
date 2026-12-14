@@ -2,13 +2,14 @@
 """
 Flask-based lightweight web dashboard for nrod-railhub.
 
-This file refactors route rendering to use a shared header/footer and adds
-a persistent top navigation bar with a quick filter form. Styles are kept
-simple and inline to avoid adding new dependencies.
+Routes emit HTML fragments and render_page() wraps them in the shared shell
+(sidebar, quick filter, theme toggle). Styling follows shadcn/ui and lives in
+web/static/theme.css (shared with the visualisation app) and dashboard.css.
 """
 
 from __future__ import annotations
 
+import re
 import time
 import json
 import yaml
@@ -40,6 +41,73 @@ HISTORY_RETENTION_FIELDS = (
     ("retain_visualisation_days", "Visualisation events and inference runs"),
 )
 
+# Icon outlines from Lucide (https://lucide.dev, ISC licence), the set shadcn/ui uses.
+_ICONS = {
+    'train-front': '<path d="M8 3.1V7a4 4 0 0 0 8 0V3.1"/><path d="m9 15-1-1"/><path d="m15 15 1-1"/><path d="M9 19c-2.8 0-5-2.2-5-5v-4a8 8 0 0 1 16 0v4c0 2.8-2.2 5-5 5Z"/><path d="m8 19-2 3"/><path d="m16 19 2 3"/>',
+    'sparkles': '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
+    'activity': '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
+    'file-json': '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 12a1 1 0 0 0-1 1v1a1 1 0 0 1-1 1 1 1 0 0 1 1 1v1a1 1 0 0 0 1 1"/><path d="M14 18a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1 1 1 0 0 1-1-1v-1a1 1 0 0 0-1-1"/>',
+    'radio-tower': '<path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/>',
+    'map-pin': '<path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/>',
+    'search': '<path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/>',
+    'calendar-clock': '<path d="M16 2v3"/><path d="M17 15.5v1.7l1 .625"/><path d="M21 8.936V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.935"/><path d="M3 9h9.873"/><path d="M8 2v3"/><circle cx="17" cy="17" r="5"/>',
+    'calendar-days': '<path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M8 13h.01"/><path d="M12 13h.01"/><path d="M16 13h.01"/><path d="M8 17h.01"/><path d="M12 17h.01"/><path d="M16 17h.01"/>',
+    'building-2': '<path d="M10 12h4"/><path d="M10 8h4"/><path d="M14 21v-3a2 2 0 0 0-4 0v3"/><path d="M6 10H4a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-2"/><path d="M6 21V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16"/>',
+    'link-2': '<path d="M9 17H7A5 5 0 0 1 7 7h2"/><path d="M15 7h2a5 5 0 1 1 0 10h-2"/><line x1="8" x2="16" y1="12" y2="12"/>',
+    'waypoints': '<path d="m10.586 5.414-5.172 5.172"/><path d="m18.586 13.414-5.172 5.172"/><path d="M6 12h12"/><circle cx="12" cy="20" r="2"/><circle cx="12" cy="4" r="2"/><circle cx="20" cy="12" r="2"/><circle cx="4" cy="12" r="2"/>',
+    'flask-conical': '<path d="M14 2v6a2 2 0 0 0 .245.96l5.51 10.08A2 2 0 0 1 18 22H6a2 2 0 0 1-1.755-2.96l5.51-10.08A2 2 0 0 0 10 8V2"/><path d="M6.453 15h11.094"/><path d="M8.5 2h7"/>',
+    'chart-column': '<path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>',
+    'settings': '<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/>',
+    'sun-moon': '<path d="M12 2v2"/><path d="M14.837 16.385a6 6 0 1 1-7.223-7.222c.624-.147.97.66.715 1.248a4 4 0 0 0 5.26 5.259c.589-.255 1.396.09 1.248.715"/><path d="M16 12a4 4 0 0 0-4-4"/><path d="m19 5-1.256 1.256"/><path d="M20 12h2"/>',
+    'menu': '<path d="M4 5h16"/><path d="M4 12h16"/><path d="M4 19h16"/>',
+}
+
+# (group, ((active key, path, label, icon), ...))
+_NAV_GROUPS = (
+    ("Live", (
+        ("home", "/", "Home", "train-front"),
+        ("interesting", "/interesting", "Interesting", "sparkles"),
+        ("events", "/events", "Events", "activity"),
+        ("raw", "/raw-events", "Raw Events", "file-json"),
+        ("signals", "/signals", "Signals", "radio-tower"),
+    )),
+    ("Trains and schedules", (
+        ("trust", "/trust", "TRUST", "map-pin"),
+        ("rtt", "/rtt", "RTT", "search"),
+        ("vstp", "/vstp", "VSTP", "calendar-clock"),
+        ("cif", "/cif", "CIF", "calendar-days"),
+    )),
+    ("Reference", (
+        ("tocs", "/tocs", "TOCs", "building-2"),
+        ("toc-td-areas", "/toc-td-areas", "TOC-TD Areas", "link-2"),
+        ("signal-mappings", "/signal-mappings", "Signal Mappings", "waypoints"),
+        ("td-decode-lab", "/td-decode-lab", "TD Decode Lab", "flask-conical"),
+    )),
+    ("System", (
+        ("stats", "/stats", "Stats", "chart-column"),
+        ("config", "/config", "Configuration", "settings"),
+    )),
+)
+
+
+def _icon(name: str) -> str:
+    return (
+        "<svg class='icon-svg' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' "
+        f"stroke-linecap='round' stroke-linejoin='round' aria-hidden='true'>{_ICONS[name]}</svg>"
+    )
+
+
+_CURRENT = " aria-current='page'"
+
+
+def _tabs(*tabs: tuple[str, str, bool]) -> str:
+    """Render (label, href, active) links as a tab strip."""
+    return "<nav class='tabs' aria-label='View'>" + "".join(
+        f"<a href='{html.escape(href)}'{_CURRENT if active else ''}>{label}</a>"
+        for label, href, active in tabs
+    ) + "</nav>"
+
+
 def _retention_value(config: Dict[str, Any], key: str, default: Any) -> Any:
     value = config.get(key)
     if value is None:
@@ -64,8 +132,32 @@ def _retention_form_error() -> Optional[str]:
     return None
 
 
-def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = None, log_queue: Optional["queue.Queue[str]"] = None) -> None:
-    app = Flask(__name__)
+_PREFIX_RE = re.compile(r"(?:/[A-Za-z0-9_-]+)+")
+_STATIC_DIR = pathlib.Path(__file__).resolve().parent.parent / "web" / "static"
+_ROOT_LINK_RE = re.compile(r"""((?:href|src|action)=["']|fetch\(["'])/(?!/)""")
+
+
+def _add_url_prefix(response):
+    """Re-root links when a reverse proxy serves the dashboard under a subpath.
+
+    The proxy sends the subpath in X-Forwarded-Prefix; without it nothing changes.
+    """
+    prefix = request.headers.get("X-Forwarded-Prefix", "").rstrip("/")
+    if not _PREFIX_RE.fullmatch(prefix):
+        return response
+    location = response.headers.get("Location", "")
+    if location.startswith("/") and not location.startswith("//"):
+        response.headers["Location"] = prefix + location
+    if response.mimetype == "text/html" and not response.is_streamed:
+        page = response.get_data(as_text=True)
+        response.set_data(_ROOT_LINK_RE.sub(lambda m: f"{m.group(1)}{prefix}/", page))
+    return response
+
+
+def create_app(db_path: str, config_path: Optional[str] = None) -> Flask:
+    """Build the dashboard app without starting a server (used by gunicorn)."""
+    app = Flask(__name__, static_folder=str(_STATIC_DIR), static_url_path="/static")
+    app.after_request(_add_url_prefix)
     if not is_postgres_target(db_path):
         db_path = str(pathlib.Path(db_path).expanduser())
     conn = connect(db_path, named_rows=True)
@@ -136,84 +228,48 @@ def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = No
 
     # Shared UI parts
     def nav_html(active: str = "") -> str:
-        area = request.args.get("area", "").strip()
-        hc = request.args.get("hc", "").strip()
+        area = html.escape(request.args.get("area", "").strip())
+        hc = html.escape(request.args.get("hc", "").strip())
+        links = []
+        for group, items in _NAV_GROUPS:
+            links.append(f"<div class='nav-label'>{group}</div>")
+            for key, href, label, icon in items:
+                state = f" active'{_CURRENT}" if key == active else "'"
+                links.append(f"<a href='{href}' class='navlink{state}>{_icon(icon)}{label}</a>")
         # quick filter form posts as GET to home
         return (
-            "<div class='topnav'>"
-            "<div class='brand'><a href='/' class='brand-link'>NR RailHub</a></div>"
-            "<div class='links'>"
-            f"<a href='/' class='navlink {'active' if active=='home' else ''}'>Home</a>"
-            f"<a href='/interesting' class='navlink {'active' if active=='interesting' else ''}'>Interesting</a>"
-            f"<a href='/events' class='navlink {'active' if active=='events' else ''}'>Events</a>"
-            f"<a href='/raw-events' class='navlink {'active' if active=='raw' else ''}'>Raw Events</a>"
-            f"<a href='/signals' class='navlink {'active' if active=='signals' else ''}'>Signals</a>"
-            f"<a href='/trust' class='navlink {'active' if active=='trust' else ''}'>TRUST</a>"
-            f"<a href='/rtt' class='navlink {'active' if active=='rtt' else ''}'>RTT</a>"
-            f"<a href='/vstp' class='navlink {'active' if active=='vstp' else ''}'>VSTP</a>"
-            f"<a href='/cif' class='navlink {'active' if active=='cif' else ''}'>CIF</a>"
-            f"<a href='/tocs' class='navlink {'active' if active=='tocs' else ''}'>TOCs</a>"
-            f"<a href='/toc-td-areas' class='navlink {'active' if active=='toc-td-areas' else ''}'>TOC-TD Areas</a>"
-            f"<a href='/signal-mappings' class='navlink {'active' if active=='signal-mappings' else ''}'>Signal Mappings</a>"
-            f"<a href='/td-decode-lab' class='navlink {'active' if active=='td-decode-lab' else ''}'>TD Decode Lab</a>"
-            f"<a href='/stats' class='navlink {'active' if active=='stats' else ''}'>Stats</a>"
-            "</div>"
-            "<div class='quickfilter'>"
-            f"<form method='get' action='/'><input name='area' placeholder='Area' value='{area}' size='4'/> "
-            f"<input name='hc' placeholder='Headcode' value='{hc}' size='6'/> "
-            "<button type='submit'>Filter</button></form>"
-            "</div>"
-            "<div class='config-icon'>"
-            f"<a href='/config' class='navlink icon-link {'active' if active=='config' else ''}' title='Configuration'>⚙️</a>"
-            "</div>"
-            "</div>"
+            "<nav class='sidebar' id='sidebar' aria-label='Main'>"
+            f"<a href='/' class='brand'><span>{_icon('train-front')}</span>NR RailHub</a>"
+            + "".join(links) +
+            "</nav>"
+            "<header class='topbar'>"
+            "<button type='button' class='ghost icon menu-toggle' data-menu-toggle aria-label='Menu' "
+            f"aria-controls='sidebar' aria-expanded='false'>{_icon('menu')}</button>"
+            "<form method='get' action='/'>"
+            f"<input name='area' placeholder='Area' aria-label='TD area' value='{area}'> "
+            f"<input name='hc' placeholder='Headcode' aria-label='Headcode' value='{hc}'> "
+            "<button type='submit' class='outline'>Filter</button></form>"
+            "<button type='button' class='ghost icon' data-theme-toggle aria-label='Toggle light or dark theme' "
+            f"title='Toggle theme'>{_icon('sun-moon')}</button>"
+            "</header>"
         )
 
     def render_page(title: str, body_parts: List[str], active: str = "home", auto_refresh: int = 0) -> str:
         # body_parts is a list of HTML fragments; they will be joined
         refresh_meta = f"<meta http-equiv='refresh' content='{auto_refresh}'>" if auto_refresh and auto_refresh > 0 else ""
         head = (
-            "<html><head><meta charset='utf-8'>"
-            f"<title>{title}</title>"
+            "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            f"<title>{html.escape(title)}</title>"
             f"{refresh_meta}"
-            "<style>"
-            "body{font-family:system-ui,Arial;margin:0;padding:0;background:#fff;color:#222}"
-            ".container{max-width:1100px;margin:90px auto 40px;padding:20px}"
-            ".topnav{position:fixed;top:0;left:0;right:0;height:64px;background:#0b5cff;color:white;display:flex;align-items:center;padding:0 14px;box-shadow:0 2px 6px rgba(0,0,0,0.08);z-index:999}"
-            ".brand{font-weight:700;margin-right:18px}"
-            ".brand-link{color:white;text-decoration:none;font-size:18px}"
-            ".links{display:flex;gap:12px;margin-right:20px}"
-            ".navlink{color:rgba(255,255,255,0.9);text-decoration:none;padding:8px 10px;border-radius:6px;font-size:14px}"
-            ".navlink:hover{background:rgba(255,255,255,0.06)}"
-            ".navlink.active{background:rgba(0,0,0,0.12)}"
-            ".quickfilter{margin-left:auto;margin-right:12px}"
-            ".quickfilter input{padding:6px 8px;border-radius:6px;border:0;margin-right:6px}"
-            ".quickfilter button{padding:6px 8px;border-radius:6px;border:0;background:#ffd24d;color:#222}"
-            ".config-icon{display:flex;align-items:center}"
-            ".icon-link{font-size:24px;padding:8px 12px}"
-            "table{border-collapse:collapse;width:100%;background:white;margin-top:8px}"
-            "th,td{border-bottom:1px solid #eee;padding:8px 10px;font-size:14px;text-align:left}"
-            "th{background:#f7f9fc;font-weight:600;cursor:pointer;user-select:none}"
-            "th a{display:block;width:100%;height:100%}"
-            "th:hover{background:#e8f0fe}"
-            ".pill{display:inline-block;padding:4px 8px;border-radius:999px;background:#eef3ff;margin-right:6px;font-size:13px}"
-            ".badge{display:inline-block;padding:3px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}"
-            ".badge.inferred{background:#eef2ff;color:#3730a3}"
-            ".badge.reviewed{background:#fef3c7;color:#92400e}"
-            ".badge.confirmed{background:#d1fae5;color:#065f46}"
-            ".badge.manual{background:#e0f2fe;color:#075985}"
-            ".badge.unknown{background:#e5e7eb;color:#374151}"
-            ".badge.probable{background:#fde68a;color:#92400e}"
-            ".badge.corrected{background:#fecaca;color:#991b1b}"
-            ".badge.revoked{background:#f3f4f6;color:#6b7280}"
-            ".dim{color:#6c757d;font-size:12px}"
-            ".mono{font-family:monospace}"
-            "</style>"
+            "<link rel='stylesheet' href='/static/theme.css'>"
+            "<link rel='stylesheet' href='/static/dashboard.css'>"
+            "<script src='/static/theme.js'></script>"
             "</head><body>"
         )
-        body = "<div class='container'>" + nav_html(active) + "".join(body_parts) + "</div>"
-        foot = "</body></html>"
-        return "\n".join([head, body, foot])
+        # Wide tables scroll inside their own frame instead of stretching the page.
+        content = "".join(body_parts).replace("<table", "<div class='table-wrap'><table").replace("</table>", "</table></div>")
+        return "\n".join([head, nav_html(active), f"<main class='container'>{content}</main>", "</body></html>"])
 
     def _parse_date_bound(value: str, *, end_of_day: bool = False) -> Optional[int]:
         value = (value or "").strip()
@@ -292,12 +348,23 @@ def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = No
             rows = q("SELECT * FROM td_state ORDER BY last_time_ms DESC LIMIT 200")
         areas = [r[0] for r in q("SELECT DISTINCT td_area FROM td_state ORDER BY td_area")]
         body = []
+        body.append("<h2>Live trains</h2><p class='dim'>Latest position of each train reported by the Train Describer feed.</p>")
+        body.append("<div class='stat-row'>" + "".join(
+            f"<div class='card stat-card'><h3>{label}</h3><div class='stat-value'>{counts[key]:,}</div></div>"
+            for label, key in (
+                ("Tracked trains", "td_state"), ("TD events", "td_event"),
+                ("TRUST trains", "trust_state"), ("VSTP schedules", "vstp_state"),
+            )
+        ) + "</div>")
         # area pills
-        body.append("<div>Filter: " + " ".join([f"<a class='pill' href='/?area={a}'>{a}</a>" for a in areas]) + " <a class='pill' href='/'>ALL</a></div>")
-        body.append("<h3>Latest TD state" + (f" (area {area})" if area else "") + "</h3>")
+        pills = [("All areas", "/", not area)] + [(html.escape(a or ""), "/?" + urlencode({"area": a or ""}), a == area) for a in areas]
+        body.append("<div class='pills'>" + "".join(
+            f"<a class='pill{' active' if on else ''}' href='{href}'>{label}</a>" for label, href, on in pills
+        ) + "</div>")
+        body.append("<h3>Latest TD state" + (f" (area {html.escape(area)})" if area else "") + "</h3>")
         # Add search filter box
-        body.append("<div style='margin:10px 0'><input type='text' id='tableFilter' placeholder='Filter by headcode, location, berth...' style='padding:8px;width:300px;border:1px solid #ccc;border-radius:4px'/> <span id='filterCount' style='margin-left:10px;color:#6c757d'></span></div>")
-        body.append("<table id='tdStateTable'><thead><tr><th onclick='sortTable(0)' style='cursor:pointer'>Area <span id='sort0'></span></th><th onclick='sortTable(1)' style='cursor:pointer'>Headcode <span id='sort1'></span></th><th onclick='sortTable(2)' style='cursor:pointer'>Time <span id='sort2'></span></th><th onclick='sortTable(3)' style='cursor:pointer'>From <span id='sort3'></span></th><th onclick='sortTable(4)' style='cursor:pointer'>To <span id='sort4'></span></th><th onclick='sortTable(5)' style='cursor:pointer'>Location <span id='sort5'></span></th><th onclick='sortTable(6)' style='cursor:pointer'>Plat <span id='sort6'></span></th><th onclick='sortTable(7)' style='cursor:pointer'>Sched <span id='sort7'></span></th><th onclick='sortTable(8)' style='cursor:pointer'>Operation <span id='sort8'></span></th></tr></thead><tbody>")
+        body.append("<div class='table-filter'><input type='text' id='tableFilter' placeholder='Filter by headcode, location, berth...' aria-label='Filter rows'/> <span id='filterCount' class='dim' role='status'></span></div>")
+        body.append("<table id='tdStateTable'><thead><tr><th onclick='sortTable(0)'>Area <span id='sort0'></span></th><th onclick='sortTable(1)'>Headcode <span id='sort1'></span></th><th onclick='sortTable(2)'>Time <span id='sort2'></span></th><th onclick='sortTable(3)'>From <span id='sort3'></span></th><th onclick='sortTable(4)'>To <span id='sort4'></span></th><th onclick='sortTable(5)'>Location <span id='sort5'></span></th><th onclick='sortTable(6)'>Plat <span id='sort6'></span></th><th onclick='sortTable(7)'>Sched <span id='sort7'></span></th><th onclick='sortTable(8)'>Operation <span id='sort8'></span></th></tr></thead><tbody>")
         for r in rows:
             # Build schedule string similar to original
             sched = ""
@@ -571,8 +638,8 @@ filterInput.addEventListener('input', updateFilter);
         st = q("SELECT * FROM td_state WHERE td_area=? AND headcode=?", (area, hc))
         # Query both berth and signal events
         ev = q("SELECT ts_ms, ts_iso, msg_type, from_berth, to_berth, descr FROM td_berth_events WHERE td_area=? AND headcode=? ORDER BY ts_ms DESC LIMIT 200", (area, hc))
-        body = [f"<h2>{area} / {hc}</h2>"]
-        body.append(f"<p><a href='/'>Back</a></p>")
+        body = [f"<h2>{html.escape(area)} / {html.escape(hc)}</h2>"]
+        body.append("<p><a class='button outline sm' href='/'>← All trains</a></p>")
         if st:
             r = st[0]
             body.append("<h3>Train State</h3>")
@@ -750,9 +817,9 @@ filterInput.addEventListener('input', updateFilter);
                 
                 # Save to file
                 if save_yaml_config(config_data):
-                    body.append("<p style='color:green;padding:10px;background:#f0f9ff;border-radius:6px'><b>✓ Configuration saved successfully!</b></p>")
+                    body.append("<p class='alert success'><b>✓ Configuration saved successfully!</b></p>")
                 else:
-                    body.append("<p style='color:red;padding:10px;background:#fff0f0;border-radius:6px'><b>✗ Error saving configuration. Check logs for details.</b></p>")
+                    body.append("<p class='alert error'><b>✗ Error saving configuration. Check logs for details.</b></p>")
             
             elif action == "rebuild_mapper":
                 # Handle mapper rebuild (moved from /mapper route)
@@ -770,7 +837,7 @@ filterInput.addEventListener('input', updateFilter);
                         cursor.execute("UPDATE mapper_config SET value=?, updated_at_utc=__NOW_ISO__ WHERE key='post_ms'", (post_ms,))
                         cursor.execute("UPDATE mapper_config SET value=?, updated_at_utc=__NOW_ISO__ WHERE key='tau_ms'", (tau_ms,))
                         conn.commit()
-                        body.append("<p style='color:green'><b>Mapper configuration saved to database</b></p>")
+                        body.append("<p class='alert success'><b>Mapper configuration saved to database</b></p>")
                     
                     # Import mapper function
                     from .mapper import process_batch_for_mapper
@@ -901,27 +968,27 @@ filterInput.addEventListener('input', updateFilter);
                         conn.commit()
                         progress_messages.append(f"Rebuild complete: processed {total_observations} observations, generated {total_inserted} score entries")
                         
-                        body.append("<div style='background:#f7f9fc;padding:10px;border-radius:6px;margin:10px 0'>")
+                        body.append("<div class='card'>")
                         for msg in progress_messages:
-                            body.append(f"<p class='dim' style='margin:4px 0'>{msg}</p>")
+                            body.append(f"<p class='dim'>{msg}</p>")
                         body.append("</div>")
                         
-                        body.append(f"<p style='color:green'><b>Rebuild complete!</b></p>")
+                        body.append(f"<p class='alert success'><b>Rebuild complete!</b></p>")
                         body.append(f"<p>Deleted: {deleted} | Inserted: {total_inserted} | Observations: {total_observations}</p>")
                 
                 except Exception as e:
                     conn.rollback()
                     logger.error(f"Web dashboard: Error during mapper rebuild: {e}")
-                    body.append(f"<p style='color:red'>Error during rebuild: {e}</p>")
+                    body.append(f"<p class='alert error'>Error during rebuild: {e}</p>")
                     import traceback
-                    body.append(f"<pre style='font-size:11px;background:#f7f9fc;padding:8px'>{traceback.format_exc()}</pre>")
+                    body.append(f"<pre>{traceback.format_exc()}</pre>")
         
         # Load current configuration
         config_data = load_yaml_config()
         
         # Check if config file exists
         if not _config_path or not pathlib.Path(_config_path).exists():
-            body.append(f"<p style='color:orange;padding:10px;background:#fff8e6;border-radius:6px'><b>⚠ No configuration file specified or file not found.</b></p>")
+            body.append(f"<p class='alert warning'><b>⚠ No configuration file specified or file not found.</b></p>")
             if _config_path:
                 body.append(f"<p class='dim'>Expected: {_config_path}</p>")
             body.append("<p>Configuration changes will not be saved to file. You can still adjust mapper settings below.</p>")
@@ -944,36 +1011,36 @@ filterInput.addEventListener('input', updateFilter);
         body.append("<h3>Application Configuration</h3>")
         body.append("<p class='dim'>Adjust settings below and click 'Save Configuration' to persist changes to the YAML file.</p>")
         
-        body.append("<form method='post' style='max-width:800px'>")
+        body.append("<form method='post' class='settings-form'>")
         body.append("<input type='hidden' name='action' value='save_config'>")
         
         # Authentication Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Network Rail Authentication</legend>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Email/Username:</label><input type='text' name='user' value=\"{config_data.get('user', '')}\" style='width:300px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Password:</label><input type='password' name='password' value=\"{config_data.get('password', '')}\" style='width:300px;padding:6px'></div>")
+        body.append("<fieldset>")
+        body.append("<legend>Network Rail Authentication</legend>")
+        body.append(f"<div class='form-row'><label>Email/Username:</label><input type='text' name='user' value=\"{config_data.get('user', '')}\"></div>")
+        body.append(f"<div class='form-row'><label>Password:</label><input type='password' name='password' value=\"{config_data.get('password', '')}\"></div>")
         body.append("</fieldset>")
         
         # STOMP Connection Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>STOMP Connection</legend>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Host:</label><input type='text' name='host' value=\"{config_data.get('host', 'publicdatafeeds.networkrail.co.uk')}\" style='width:300px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Port:</label><input type='number' name='port' value=\"{config_data.get('port', 61618)}\" style='width:100px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Virtual Host:</label><input type='text' name='vhost' value=\"{config_data.get('vhost', 'publicdatafeeds.networkrail.co.uk')}\" style='width:300px;padding:6px'></div>")
+        body.append("<fieldset>")
+        body.append("<legend>STOMP Connection</legend>")
+        body.append(f"<div class='form-row'><label>Host:</label><input type='text' name='host' value=\"{config_data.get('host', 'publicdatafeeds.networkrail.co.uk')}\"></div>")
+        body.append(f"<div class='form-row'><label>Port:</label><input type='number' name='port' value=\"{config_data.get('port', 61618)}\"></div>")
+        body.append(f"<div class='form-row'><label>Virtual Host:</label><input type='text' name='vhost' value=\"{config_data.get('vhost', 'publicdatafeeds.networkrail.co.uk')}\"></div>")
         body.append("</fieldset>")
         
         # Filtering Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Filtering Options</legend>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Headcode Filter:</label><input type='text' name='headcode' value=\"{config_data.get('headcode', '')}\" placeholder='e.g., 2C90' style='width:150px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>UID Filter:</label><input type='text' name='uid' value=\"{config_data.get('uid', '')}\" placeholder='e.g., C43876' style='width:150px;padding:6px'></div>")
+        body.append("<fieldset>")
+        body.append("<legend>Filtering Options</legend>")
+        body.append(f"<div class='form-row'><label>Headcode Filter:</label><input type='text' name='headcode' value=\"{config_data.get('headcode', '')}\" placeholder='e.g., 2C90'></div>")
+        body.append(f"<div class='form-row'><label>UID Filter:</label><input type='text' name='uid' value=\"{config_data.get('uid', '')}\" placeholder='e.g., C43876'></div>")
         td_area_val = ','.join(config_data.get('td_area', [])) if isinstance(config_data.get('td_area'), list) else ''
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>TD Area Filter:</label><input type='text' name='td_area' value=\"{td_area_val}\" placeholder='e.g., EK,WR' style='width:200px;padding:6px'><span class='dim' style='margin-left:8px'>Comma-separated</span></div>")
+        body.append(f"<div class='form-row'><label>TD Area Filter:</label><input type='text' name='td_area' value=\"{td_area_val}\" placeholder='e.g., EK,WR'><span class='dim'>Comma-separated</span></div>")
         
         # TOC Filter (multi-select)
-        body.append("<div style='margin-bottom:10px'>")
-        body.append("<label style='display:inline-block;width:180px;vertical-align:top'>TOC Filter:</label>")
-        body.append("<div style='display:inline-block;max-height:200px;overflow-y:auto;border:1px solid #ccc;padding:8px;border-radius:4px;background:white'>")
+        body.append("<div class='form-row'>")
+        body.append("<label>TOC Filter:</label>")
+        body.append("<div class='scroll-list'>")
         
         # Get TOC codes from database
         try:
@@ -987,115 +1054,115 @@ filterInput.addEventListener('input', updateFilter);
                     code = toc_row['toc_code']
                     name = toc_row['toc_name']
                     checked = 'checked' if code in selected_tocs else ''
-                    body.append(f"<div style='margin:2px 0'><label style='display:block'><input type='checkbox' name='toc_filter' value='{code}' {checked}> <span class='mono' style='font-weight:600'>{code}</span> - {name}</label></div>")
+                    body.append(f"<div><label><input type='checkbox' name='toc_filter' value='{code}' {checked}> <span class='mono'>{code}</span> - {name}</label></div>")
             else:
-                body.append("<p class='dim' style='margin:0'>No TOC data available</p>")
+                body.append("<p class='dim'>No TOC data available</p>")
         except Exception as e:
             logger.error(f"Failed to load TOC list for config: {e}")
-            body.append(f"<p class='dim' style='margin:0'>Error loading TOC list: {e}</p>")
+            body.append(f"<p class='dim'>Error loading TOC list: {e}</p>")
         
         body.append("</div>")
-        body.append("<br><span class='dim' style='margin-left:188px'>Select TOCs to filter TRUST messages (leave unchecked for all)</span>")
+        body.append("<span class='dim'>Select TOCs to filter TRUST messages (leave unchecked for all)</span>")
         body.append("</div>")
         
         body.append("</fieldset>")
         
         # Display Options Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Display Options</legend>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Console Width:</label><input type='number' name='width' value=\"{config_data.get('width', 96)}\" style='width:100px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Pretty Output:</label><input type='checkbox' name='pretty' {'checked' if config_data.get('pretty', True) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Interactive Mode:</label><input type='checkbox' name='interactive' {'checked' if config_data.get('interactive', False) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Only Show Changes:</label><input type='checkbox' name='only_changes' {'checked' if config_data.get('only_changes', True) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Repeat After (sec):</label><input type='number' name='repeat_after' value=\"{config_data.get('repeat_after', 300)}\" style='width:100px;padding:6px'></div>")
+        body.append("<fieldset>")
+        body.append("<legend>Display Options</legend>")
+        body.append(f"<div class='form-row'><label>Console Width:</label><input type='number' name='width' value=\"{config_data.get('width', 96)}\"></div>")
+        body.append(f"<div class='form-row'><label>Pretty Output:</label><input type='checkbox' name='pretty' {'checked' if config_data.get('pretty', True) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Interactive Mode:</label><input type='checkbox' name='interactive' {'checked' if config_data.get('interactive', False) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Only Show Changes:</label><input type='checkbox' name='only_changes' {'checked' if config_data.get('only_changes', True) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Repeat After (sec):</label><input type='number' name='repeat_after' value=\"{config_data.get('repeat_after', 300)}\"></div>")
         body.append("</fieldset>")
         
         # Logging Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Logging & Debugging</legend>")
+        body.append("<fieldset>")
+        body.append("<legend>Logging & Debugging</legend>")
         log_level = config_data.get('log_level', 'error')
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Log Level:</label><select name='log_level' style='padding:6px'>")
+        body.append(f"<div class='form-row'><label>Log Level:</label><select name='log_level'>")
         for level in ['error', 'warning', 'info', 'verbose']:
             selected = 'selected' if level == log_level else ''
             body.append(f"<option value='{level}' {selected}>{level.title()}</option>")
         body.append("</select></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Verbose Mode:</label><input type='checkbox' name='verbose' {'checked' if config_data.get('verbose', False) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Trace Headcode:</label><input type='checkbox' name='trace_headcode' {'checked' if config_data.get('trace_headcode', False) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Status Every (sec):</label><input type='number' name='status_every' value=\"{config_data.get('status_every', 15)}\" style='width:100px;padding:6px'></div>")
+        body.append(f"<div class='form-row'><label>Verbose Mode:</label><input type='checkbox' name='verbose' {'checked' if config_data.get('verbose', False) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Trace Headcode:</label><input type='checkbox' name='trace_headcode' {'checked' if config_data.get('trace_headcode', False) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Status Every (sec):</label><input type='number' name='status_every' value=\"{config_data.get('status_every', 15)}\"></div>")
         body.append("</fieldset>")
         
         # Reference Data Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Reference Data Caching</legend>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>CORPUS Cache:</label><input type='text' name='corpus_cache' value=\"{config_data.get('corpus_cache', '~/.cache/openraildata/CORPUSExtract.json')}\" style='width:400px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>CORPUS Refresh:</label><input type='checkbox' name='corpus_refresh' {'checked' if config_data.get('corpus_refresh', False) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>SMART Cache:</label><input type='text' name='smart_cache' value=\"{config_data.get('smart_cache', '~/.cache/openraildata/SMART.json')}\" style='width:400px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>SMART Refresh:</label><input type='checkbox' name='smart_refresh' {'checked' if config_data.get('smart_refresh', False) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Schedule Cache:</label><input type='text' name='schedule_cache' value=\"{config_data.get('schedule_cache', '~/.cache/openraildata/SCHEDULE_toc-full.json.gz')}\" style='width:400px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Schedule Refresh:</label><input type='checkbox' name='schedule_refresh' {'checked' if config_data.get('schedule_refresh', False) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Use Schedule:</label><input type='checkbox' name='use_schedule' {'checked' if config_data.get('use_schedule', True) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Schedule Type:</label><input type='text' name='schedule_type' value=\"{config_data.get('schedule_type', 'CIF_ALL_FULL_DAILY')}\" style='width:250px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Schedule Day:</label><input type='text' name='schedule_day' value=\"{config_data.get('schedule_day', 'toc-full')}\" style='width:250px;padding:6px'></div>")
+        body.append("<fieldset>")
+        body.append("<legend>Reference Data Caching</legend>")
+        body.append(f"<div class='form-row'><label>CORPUS Cache:</label><input type='text' name='corpus_cache' value=\"{config_data.get('corpus_cache', '~/.cache/openraildata/CORPUSExtract.json')}\"></div>")
+        body.append(f"<div class='form-row'><label>CORPUS Refresh:</label><input type='checkbox' name='corpus_refresh' {'checked' if config_data.get('corpus_refresh', False) else ''}></div>")
+        body.append(f"<div class='form-row'><label>SMART Cache:</label><input type='text' name='smart_cache' value=\"{config_data.get('smart_cache', '~/.cache/openraildata/SMART.json')}\"></div>")
+        body.append(f"<div class='form-row'><label>SMART Refresh:</label><input type='checkbox' name='smart_refresh' {'checked' if config_data.get('smart_refresh', False) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Schedule Cache:</label><input type='text' name='schedule_cache' value=\"{config_data.get('schedule_cache', '~/.cache/openraildata/SCHEDULE_toc-full.json.gz')}\"></div>")
+        body.append(f"<div class='form-row'><label>Schedule Refresh:</label><input type='checkbox' name='schedule_refresh' {'checked' if config_data.get('schedule_refresh', False) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Use Schedule:</label><input type='checkbox' name='use_schedule' {'checked' if config_data.get('use_schedule', True) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Schedule Type:</label><input type='text' name='schedule_type' value=\"{config_data.get('schedule_type', 'CIF_ALL_FULL_DAILY')}\"></div>")
+        body.append(f"<div class='form-row'><label>Schedule Day:</label><input type='text' name='schedule_day' value=\"{config_data.get('schedule_day', 'toc-full')}\"></div>")
         body.append("</fieldset>")
         
         # Database & Web Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Database & Web Dashboard</legend>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Database Path:</label><input type='text' name='db_path' value=\"{config_data.get('db_path', '')}\" style='width:400px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Web Port:</label><input type='number' name='web_port' value=\"{config_data.get('web_port', 8088) or ''}\" style='width:100px;padding:6px'><span class='dim' style='margin-left:8px'>Leave empty to disable</span></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Enable Mapper:</label><input type='checkbox' name='enable_mapper' {'checked' if config_data.get('enable_mapper', True) else ''}></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Save Raw JSON:</label><input type='checkbox' name='save_raw_json' {'checked' if config_data.get('save_raw_json', True) else ''}><span class='dim' style='margin-left:8px'>Disabling reduces database size</span></div>")
+        body.append("<fieldset>")
+        body.append("<legend>Database & Web Dashboard</legend>")
+        body.append(f"<div class='form-row'><label>Database Path:</label><input type='text' name='db_path' value=\"{config_data.get('db_path', '')}\"></div>")
+        body.append(f"<div class='form-row'><label>Web Port:</label><input type='number' name='web_port' value=\"{config_data.get('web_port', 8088) or ''}\"><span class='dim'>Leave empty to disable</span></div>")
+        body.append(f"<div class='form-row'><label>Enable Mapper:</label><input type='checkbox' name='enable_mapper' {'checked' if config_data.get('enable_mapper', True) else ''}></div>")
+        body.append(f"<div class='form-row'><label>Save Raw JSON:</label><input type='checkbox' name='save_raw_json' {'checked' if config_data.get('save_raw_json', True) else ''}><span class='dim'>Disabling reduces database size</span></div>")
         body.append("</fieldset>")
         
         # Data Retention Section
-        body.append("<fieldset style='border:1px solid #ddd;padding:15px;margin:15px 0;border-radius:6px'>")
-        body.append("<legend style='font-weight:600;padding:0 8px'>Data Retention</legend>")
-        body.append("<p class='dim' style='margin-top:0'>Configure automatic data retention. Changes require application restart.</p>")
+        body.append("<fieldset>")
+        body.append("<legend>Data Retention</legend>")
+        body.append("<p class='dim'>Configure automatic data retention. Changes require application restart.</p>")
         retain_trust_days = config_data.get('retain_trust_days') if config_data.get('retain_trust_days') is not None else config_data.get('retain-trust-days', '')
         retain_vstp_days = config_data.get('retain_vstp_days') if config_data.get('retain_vstp_days') is not None else config_data.get('retain-vstp-days', '')
         retention_interval = config_data.get('retention_interval') if config_data.get('retention_interval') is not None else config_data.get('retention-interval', 3600)
         retention_batch_size = config_data.get('retention_batch_size') if config_data.get('retention_batch_size') is not None else config_data.get('retention-batch-size', 1000)
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Retain TRUST (days):</label><input type='number' name='retain_trust_days' value=\"{retain_trust_days}\" placeholder='Leave empty to disable' style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Days to keep TRUST messages</span></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Retain VSTP (days):</label><input type='number' name='retain_vstp_days' value=\"{retain_vstp_days}\" placeholder='Leave empty to disable' style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Days to keep VSTP schedules</span></div>")
+        body.append(f"<div class='form-row'><label>Retain TRUST (days):</label><input type='number' name='retain_trust_days' value=\"{retain_trust_days}\" placeholder='Leave empty to disable'><span class='dim'>Days to keep TRUST messages</span></div>")
+        body.append(f"<div class='form-row'><label>Retain VSTP (days):</label><input type='number' name='retain_vstp_days' value=\"{retain_vstp_days}\" placeholder='Leave empty to disable'><span class='dim'>Days to keep VSTP schedules</span></div>")
         retain_cif_days = _retention_value(config_data, "retain_cif_days", "")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:280px'>Retain CIF schedules (days):</label><input type='number' name='retain_cif_days' value=\"{retain_cif_days}\" placeholder='Leave empty to disable' style='width:150px;padding:6px'></div>")
+        body.append(f"<div class='form-row'><label>Retain CIF schedules (days):</label><input type='number' name='retain_cif_days' value=\"{retain_cif_days}\" placeholder='Leave empty to disable'></div>")
         for key, label in HISTORY_RETENTION_FIELDS:
             value = _retention_value(config_data, key, 28)
-            body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:280px'>Retain {label} (days):</label><input type='number' min='0' name='{key}' value=\"{value}\" style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>0 disables cleanup</span></div>")
+            body.append(f"<div class='form-row'><label>Retain {label} (days):</label><input type='number' min='0' name='{key}' value=\"{value}\"><span class='dim'>0 disables cleanup</span></div>")
         max_rows = _retention_value(config_data, "retention_max_rows", 200000)
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:280px'>Maximum rows per category:</label><input type='number' min='1' name='retention_max_rows' value=\"{max_rows}\" style='width:150px;padding:6px'></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Check Interval (sec):</label><input type='number' name='retention_interval' value=\"{retention_interval}\" style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Time between retention checks</span></div>")
-        body.append(f"<div style='margin-bottom:10px'><label style='display:inline-block;width:180px'>Batch Size:</label><input type='number' name='retention_batch_size' value=\"{retention_batch_size}\" style='width:150px;padding:6px'><span class='dim' style='margin-left:8px'>Records per deletion batch</span></div>")
+        body.append(f"<div class='form-row'><label>Maximum rows per category:</label><input type='number' min='1' name='retention_max_rows' value=\"{max_rows}\"></div>")
+        body.append(f"<div class='form-row'><label>Check Interval (sec):</label><input type='number' name='retention_interval' value=\"{retention_interval}\"><span class='dim'>Time between retention checks</span></div>")
+        body.append(f"<div class='form-row'><label>Batch Size:</label><input type='number' name='retention_batch_size' value=\"{retention_batch_size}\"><span class='dim'>Records per deletion batch</span></div>")
         body.append("</fieldset>")
         
         # Save button
-        body.append("<div style='margin-top:20px'><button type='submit' style='padding:10px 20px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;font-size:16px;cursor:pointer'>Save Configuration</button></div>")
+        body.append("<div class='form-actions'><button type='submit'>Save Configuration</button></div>")
         body.append("</form>")
         
         # Mapper Configuration & Rebuild Section
-        body.append("<hr style='margin:40px 0;border:0;border-top:2px solid #eee'>")
+        body.append("<hr>")
         body.append("<h3>Mapper Configuration & Rebuild</h3>")
         body.append(f"<p><b>Observations:</b> {mapper_stats['obs_count']} | <b>Score Entries:</b> {mapper_stats['score_count']} | <b>TD Areas:</b> {mapper_stats['areas']}</p>")
         
         body.append("""
-            <p class='dim' style='margin-bottom:15px'>
+            <p class='dim'>
             Adjust the mapper parameters below and rebuild the berth-signal correlation scores.
             The rebuild will reprocess all existing observations with the new parameters.
             </p>
         """)
         
-        body.append("<form method='post' style='background:#f7f9fc;padding:15px;border-radius:6px;max-width:800px'>")
+        body.append("<form method='post' class='card settings-form'>")
         body.append("<input type='hidden' name='action' value='rebuild_mapper'>")
-        body.append(f"<div style='margin-bottom:12px'><label style='display:inline-block;width:150px;font-weight:600'>pre_ms:</label><input type='number' name='pre_ms' value='{mapper_config.get('pre_ms', 1000)}' min='0' max='60000' required style='padding:6px;width:100px'><span class='dim' style='margin-left:8px'>Time window before step (ms)</span></div>")
-        body.append(f"<div style='margin-bottom:12px'><label style='display:inline-block;width:150px;font-weight:600'>post_ms:</label><input type='number' name='post_ms' value='{mapper_config.get('post_ms', 5000)}' min='0' max='60000' required style='padding:6px;width:100px'><span class='dim' style='margin-left:8px'>Time window after step (ms)</span></div>")
-        body.append(f"<div style='margin-bottom:12px'><label style='display:inline-block;width:150px;font-weight:600'>tau_ms:</label><input type='number' name='tau_ms' value='{mapper_config.get('tau_ms', 2500)}' min='1' max='60000' required style='padding:6px;width:100px'><span class='dim' style='margin-left:8px'>Exponential weight decay (ms)</span></div>")
-        body.append("<div style='margin-bottom:12px'><label style='display:inline-block;width:150px;font-weight:600'>TD Area Filter:</label><input type='text' name='td_area_filter' value='' placeholder='(all areas)' style='padding:6px;width:100px'><span class='dim' style='margin-left:8px'>Optional: rebuild only this area</span></div>")
-        body.append("<div style='margin-bottom:12px'><label style='display:inline-block;width:150px;font-weight:600'>Save Config:</label><input type='checkbox' name='save_mapper_config' value='yes' checked><span class='dim' style='margin-left:8px'>Save these parameters as defaults</span></div>")
-        body.append("<div style='margin-top:16px'><button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;cursor:pointer'>Rebuild Mapper Scores</button></div>")
+        body.append(f"<div class='form-row'><label>pre_ms:</label><input type='number' name='pre_ms' value='{mapper_config.get('pre_ms', 1000)}' min='0' max='60000' required><span class='dim'>Time window before step (ms)</span></div>")
+        body.append(f"<div class='form-row'><label>post_ms:</label><input type='number' name='post_ms' value='{mapper_config.get('post_ms', 5000)}' min='0' max='60000' required><span class='dim'>Time window after step (ms)</span></div>")
+        body.append(f"<div class='form-row'><label>tau_ms:</label><input type='number' name='tau_ms' value='{mapper_config.get('tau_ms', 2500)}' min='1' max='60000' required><span class='dim'>Exponential weight decay (ms)</span></div>")
+        body.append("<div class='form-row'><label>TD Area Filter:</label><input type='text' name='td_area_filter' value='' placeholder='(all areas)'><span class='dim'>Optional: rebuild only this area</span></div>")
+        body.append("<div class='form-row'><label>Save Config:</label><input type='checkbox' name='save_mapper_config' value='yes' checked><span class='dim'>Save these parameters as defaults</span></div>")
+        body.append("<div class='form-actions'><button type='submit'>Rebuild Mapper Scores</button></div>")
         body.append("</form>")
         
         body.append("""
-            <h4 style='margin-top:25px'>Parameter Explanations</h4>
+            <h4>Parameter Explanations</h4>
             <ul>
                 <li><b>pre_ms</b>: Milliseconds to look back before a berth step event when correlating with signal events</li>
                 <li><b>post_ms</b>: Milliseconds to look forward after a berth step event when correlating with signal events</li>
@@ -1131,7 +1198,7 @@ filterInput.addEventListener('input', updateFilter);
             body.append(f"<tr><td class='mono'>{r['ts_iso']}</td><td>{r['td_area']}</td><td>{r['msg_type']}</td><td>{r['address']}</td><td>{r['data'] if r['data'] else ''}</td></tr>")
         body.append("</table>")
 
-        body.append("<h3 style='margin-top:28px'>Decoded S-Class Bit Changes</h3>")
+        body.append("<h3>Decoded S-Class Bit Changes</h3>")
         try:
             change_rows = q(
                 """
@@ -1157,7 +1224,7 @@ filterInput.addEventListener('input', updateFilter);
         try:
             status = rail_db.get_sclass_correlation_status()
             cfg = status["config"]
-            body.append("<h3 style='margin-top:28px'>S-Class / Berth Correlation Status</h3>")
+            body.append("<h3>S-Class / Berth Correlation Status</h3>")
             body.append(
                 "<table><tr><th>Metric</th><th>Value</th></tr>"
                 f"<tr><td>Window Before</td><td>{cfg.get('pre_ms', 0)} ms</td></tr>"
@@ -1200,7 +1267,7 @@ filterInput.addEventListener('input', updateFilter);
                         f"<td>{r['lag_count']}</td>"
                         f"<td>{r['on_count']}</td>"
                         f"<td>{r['off_count']}</td>"
-                        f"<td class='mono'>{r['associated_bits_json']}</td>"
+                        f"<td class='mono wrap'>{r['associated_bits_json']}</td>"
                         f"<td class='mono dim'>{r['last_seen_iso']}</td>"
                         "</tr>"
                     )
@@ -1272,28 +1339,29 @@ filterInput.addEventListener('input', updateFilter);
         body.append(
             "<p class='dim'>Explore S-Class transition bits, correlated berth moves, and the evidence behind each inferred mapping.</p>"
         )
-        body.append(
-            f"<p><a class='pill' href='/td-decode-lab?view=bit{f'&area={area}' if area else ''}'>Bit view</a> "
-            f"<a class='pill' href='/td-decode-lab?view=berth{f'&area={area}' if area else ''}'>Berth view</a></p>"
-        )
+        area_query = f"&{urlencode({'area': area})}" if area else ""
+        body.append(_tabs(
+            ("Bit view", f"/td-decode-lab?view=bit{area_query}", view == "bit"),
+            ("Berth view", f"/td-decode-lab?view=berth{area_query}", view == "berth"),
+        ))
 
         body.append(
             """
-            <form method='get' style='background:#f7f9fc;padding:15px;border-radius:8px;margin:15px 0'>
+            <form method='get' class='card'>
                 <input type='hidden' name='view' value='"""+view+"""'>
-                <div style='display:grid;grid-template-columns:repeat(4,1fr);gap:12px'>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>TD Area:</label><input type='text' name='area' value='"""+html.escape(area)+"""' placeholder='e.g. EK' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>Address:</label><input type='text' name='address' value='"""+html.escape(address)+"""' placeholder='e.g. D0' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>Bit:</label><input type='number' min='0' max='7' name='bit' value='"""+(str(bit) if bit is not None else "")+"""' placeholder='0-7' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>Byte Offset:</label><input type='number' min='0' name='byte_offset' value='"""+str(byte_offset)+"""' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>Berth:</label><input type='text' name='berth' value='"""+html.escape(berth)+"""' placeholder='e.g. 0152' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>From Date:</label><input type='date' name='from_date' value='"""+html.escape(from_date)+"""' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>To Date:</label><input type='date' name='to_date' value='"""+html.escape(to_date)+"""' style='padding:6px;width:100%'></div>
-                    <div><label style='font-weight:600;display:block;margin-bottom:4px'>Min Confidence:</label><input type='number' step='0.01' min='0' max='1' name='min_confidence' value='"""+html.escape(min_confidence_raw)+"""' placeholder='0.75' style='padding:6px;width:100%'></div>
+                <div class='form-grid'>
+                    <div><label>TD Area:</label><input type='text' name='area' value='"""+html.escape(area)+"""' placeholder='e.g. EK'></div>
+                    <div><label>Address:</label><input type='text' name='address' value='"""+html.escape(address)+"""' placeholder='e.g. D0'></div>
+                    <div><label>Bit:</label><input type='number' min='0' max='7' name='bit' value='"""+(str(bit) if bit is not None else "")+"""' placeholder='0-7'></div>
+                    <div><label>Byte Offset:</label><input type='number' min='0' name='byte_offset' value='"""+str(byte_offset)+"""'></div>
+                    <div><label>Berth:</label><input type='text' name='berth' value='"""+html.escape(berth)+"""' placeholder='e.g. 0152'></div>
+                    <div><label>From Date:</label><input type='date' name='from_date' value='"""+html.escape(from_date)+"""'></div>
+                    <div><label>To Date:</label><input type='date' name='to_date' value='"""+html.escape(to_date)+"""'></div>
+                    <div><label>Min Confidence:</label><input type='number' step='0.01' min='0' max='1' name='min_confidence' value='"""+html.escape(min_confidence_raw)+"""' placeholder='0.75'></div>
                 </div>
-                <div style='margin-top:12px'>
-                    <button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;cursor:pointer;margin-right:8px'>Apply Filters</button>
-                    <a href='/td-decode-lab?view="""+view+"""' style='padding:8px 16px;background:#eee;color:#222;text-decoration:none;border-radius:6px;font-weight:600'>Clear Filters</a>
+                <div class='form-actions'>
+                    <button type='submit'>Apply Filters</button>
+                    <a href='/td-decode-lab?view="""+view+"""' class='button outline'>Clear Filters</a>
                 </div>
             </form>
             """
@@ -1310,7 +1378,7 @@ filterInput.addEventListener('input', updateFilter);
             """
         )[0]
         body.append(
-            "<div style='background:#f7f9fc;padding:12px;border-radius:6px;margin:12px 0'>"
+            "<div class='card'>"
             f"<b>Current states:</b> {counts['state_count']} &nbsp; "
             f"<b>Changes:</b> {counts['change_count']} &nbsp; "
             f"<b>Observations:</b> {counts['observation_count']} &nbsp; "
@@ -1480,7 +1548,7 @@ filterInput.addEventListener('input', updateFilter);
                             f"<td>{row['observation_count']}</td>"
                             f"<td>{int(row['mean_dt_ms']) if row['mean_dt_ms'] is not None else ''}</td>"
                             f"<td>{int(row['median_dt_ms']) if row['median_dt_ms'] is not None else ''}</td>"
-                            f"<td class='mono'>{html.escape(', '.join(bits))}</td>"
+                            f"<td class='mono wrap'>{html.escape(', '.join(bits))}</td>"
                             f"<td class='mono dim'>{html.escape(row['last_seen_iso'] or '')}</td>"
                             f"<td><a href='#bit-observations'>View</a></td>"
                             "</tr>"
@@ -1524,7 +1592,7 @@ filterInput.addEventListener('input', updateFilter);
                             f"<td><a href='/td-decode-lab?view=berth&area={html.escape(area)}&berth={html.escape(row['from_berth'])}'>{html.escape(row['from_berth'])}</a></td>"
                             f"<td><a href='/td-decode-lab?view=berth&area={html.escape(area)}&berth={html.escape(row['to_berth'])}'>{html.escape(row['to_berth'])}</a></td>"
                             f"<td>{row['dt_ms']}</td><td>{row['weight']:.3f}</td>"
-                            f"<td class='mono dim'>{html.escape(row['evidence_json'])}</td></tr>"
+                            f"<td class='mono dim wrap'>{html.escape(row['evidence_json'])}</td></tr>"
                         )
                     body.append("</table>")
                 else:
@@ -1581,7 +1649,7 @@ filterInput.addEventListener('input', updateFilter);
                     f"<td>{row['observation_count']}</td>"
                     f"<td>{int(row['mean_dt_ms']) if row['mean_dt_ms'] is not None else ''}</td>"
                     f"<td>{int(row['median_dt_ms']) if row['median_dt_ms'] is not None else ''}</td>"
-                    f"<td class='mono'>{html.escape(', '.join(bits))}</td>"
+                    f"<td class='mono wrap'>{html.escape(', '.join(bits))}</td>"
                     f"<td class='mono dim'>{html.escape(row['last_seen_iso'] or '')}</td>"
                     "</tr>"
                 )
@@ -1625,7 +1693,7 @@ filterInput.addEventListener('input', updateFilter);
                             f"<td>{html.escape(row['from_berth'])}</td><td>{html.escape(row['to_berth'])}</td>"
                             f"<td class='mono'>{html.escape(row['address'])}</td><td>{row['weight']:.3f}</td>"
                             f"<td><a href='/td-decode-lab?view=bit&area={html.escape(row['td_area'])}&address={html.escape(row['address'])}&byte_offset={row['byte_offset']}&bit={row['bit']}#bit-detail'>{html.escape(bit_name)}</a></td>"
-                            f"<td class='mono dim'>{html.escape(row['evidence_json'])}</td></tr>"
+                            f"<td class='mono dim wrap'>{html.escape(row['evidence_json'])}</td></tr>"
                         )
                     body.append("</table>")
                 else:
@@ -1649,7 +1717,7 @@ filterInput.addEventListener('input', updateFilter);
             "<h2>Realtime Trains location lookup</h2>",
             "<p>Search by CRS or TIPLOC to find service UIDs and headcodes. "
             "RTT service identities are not TRUST train IDs.</p>",
-            "<form method='get'>"
+            "<form method='get' class='card form-inline'>"
             f"<label>Location code <input name='code' maxlength='16' required value='{html.escape(code)}'></label> "
             f"<label>From (local time) <input type='datetime-local' name='time_from' value='{html.escape(time_from)}'></label> "
             f"<label>Window in minutes <input type='number' name='window' min='1' max='1439' value='{html.escape(window)}'></label> "
@@ -1768,7 +1836,7 @@ filterInput.addEventListener('input', updateFilter);
         if view == "messages":
             # Show trust_messages history
             body.append("<h2>TRUST Messages History</h2>")
-            body.append("<p><a href='/trust?view=state'>Switch to Current State View</a></p>")
+            body.append(_tabs(("Current state", "/trust?view=state", False), ("Message history", "/trust?view=messages", True)))
             
             sql = """SELECT tm.id, tm.train_id, tm.actual_timestamp_ms, tm.event_type, tm.reporting_stanox, 
                      tm.toc_id AS msg_toc_id, tm.toc_code AS canonical_toc_code, tr.toc_name, 
@@ -1863,37 +1931,37 @@ filterInput.addEventListener('input', updateFilter);
                 # Filter form
                 body.append("<h3>Filters</h3>")
                 body.append("""
-                    <form method='get' style='background:#f7f9fc;padding:15px;border-radius:6px;margin-bottom:16px'>
+                    <form method='get' class='card'>
                         <input type='hidden' name='view' value='messages'>
-                        <div style='display:grid;grid-template-columns:repeat(4,1fr);gap:12px'>
+                        <div class='form-grid'>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Train ID:</label>
-                                <input type='text' name='train_id' value='""" + html.escape(train_id) + """' placeholder='e.g. 123A45678' style='padding:6px;width:100%'>
+                                <label>Train ID:</label>
+                                <input type='text' name='train_id' value='""" + html.escape(train_id) + """' placeholder='e.g. 123A45678'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Headcode:</label>
-                                <input type='text' name='headcode' value='""" + html.escape(headcode) + """' placeholder='e.g. 2C90' style='padding:6px;width:100%'>
+                                <label>Headcode:</label>
+                                <input type='text' name='headcode' value='""" + html.escape(headcode) + """' placeholder='e.g. 2C90'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Event Type:</label>
-                                <input type='text' name='event_type' value='""" + html.escape(event_type) + """' placeholder='e.g. ARRIVAL' style='padding:6px;width:100%'>
+                                <label>Event Type:</label>
+                                <input type='text' name='event_type' value='""" + html.escape(event_type) + """' placeholder='e.g. ARRIVAL'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>STANOX:</label>
-                                <input type='text' name='stanox' value='""" + html.escape(stanox) + """' placeholder='e.g. 87701' style='padding:6px;width:100%'>
+                                <label>STANOX:</label>
+                                <input type='text' name='stanox' value='""" + html.escape(stanox) + """' placeholder='e.g. 87701'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Platform:</label>
-                                <input type='text' name='platform' value='""" + html.escape(platform) + """' placeholder='e.g. 2' style='padding:6px;width:100%'>
+                                <label>Platform:</label>
+                                <input type='text' name='platform' value='""" + html.escape(platform) + """' placeholder='e.g. 2'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Variation Status:</label>
-                                <input type='text' name='variation_status' value='""" + html.escape(variation_status) + """' placeholder='e.g. LATE' style='padding:6px;width:100%'>
+                                <label>Variation Status:</label>
+                                <input type='text' name='variation_status' value='""" + html.escape(variation_status) + """' placeholder='e.g. LATE'>
                             </div>
                         </div>
-                        <div style='margin-top:12px'>
-                            <button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;cursor:pointer;margin-right:8px'>Apply Filters</button>
-                            <a href='/trust?view=messages' style='padding:8px 16px;background:#eee;color:#222;text-decoration:none;border-radius:6px;font-weight:600'>Clear Filters</a>
+                        <div class='form-actions'>
+                            <button type='submit'>Apply Filters</button>
+                            <a href='/trust?view=messages' class='button outline'>Clear Filters</a>
                         </div>
                     </form>
                 """)
@@ -1902,15 +1970,15 @@ filterInput.addEventListener('input', updateFilter);
                     body.append(f"<p class='dim'>Showing {len(rows)} message(s)</p>")
                     body.append("<table>")
                     body.append("<tr>")
-                    body.append(f"<th><a href='{sort_url('id')}' style='color:inherit;text-decoration:none'>ID{sort_indicator('id')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('train_id')}' style='color:inherit;text-decoration:none'>Train ID{sort_indicator('train_id')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('time')}' style='color:inherit;text-decoration:none'>Timestamp{sort_indicator('time')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('event_type')}' style='color:inherit;text-decoration:none'>Event Type{sort_indicator('event_type')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('stanox')}' style='color:inherit;text-decoration:none'>STANOX{sort_indicator('stanox')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('toc')}' style='color:inherit;text-decoration:none'>TOC{sort_indicator('toc')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('variation')}' style='color:inherit;text-decoration:none'>Variation (min){sort_indicator('variation')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('status')}' style='color:inherit;text-decoration:none'>Status{sort_indicator('status')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('platform')}' style='color:inherit;text-decoration:none'>Platform{sort_indicator('platform')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('id')}'>ID{sort_indicator('id')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('train_id')}'>Train ID{sort_indicator('train_id')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('time')}'>Timestamp{sort_indicator('time')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('event_type')}'>Event Type{sort_indicator('event_type')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('stanox')}'>STANOX{sort_indicator('stanox')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('toc')}'>TOC{sort_indicator('toc')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('variation')}'>Variation (min){sort_indicator('variation')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('status')}'>Status{sort_indicator('status')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('platform')}'>Platform{sort_indicator('platform')}</a></th>")
                     body.append("<th>Created</th>")
                     body.append("</tr>")
                     for r in rows:
@@ -1942,7 +2010,7 @@ filterInput.addEventListener('input', updateFilter);
         else:
             # Show trust_state (current state)
             body.append("<h2>TRUST Current State</h2>")
-            body.append("<p><a href='/trust?view=messages'>Switch to Messages History View</a></p>")
+            body.append(_tabs(("Current state", "/trust?view=state", True), ("Message history", "/trust?view=messages", False)))
             
             sql = """SELECT ts.train_id, ts.headcode, ts.uid, ts.toc_id, tr.toc_name, 
                      ts.last_event_time, ts.last_location, ts.last_delay_min 
@@ -2017,25 +2085,25 @@ filterInput.addEventListener('input', updateFilter);
                 # Filter form
                 body.append("<h3>Filters</h3>")
                 body.append("""
-                    <form method='get' style='background:#f7f9fc;padding:15px;border-radius:6px;margin-bottom:16px'>
+                    <form method='get' class='card'>
                         <input type='hidden' name='view' value='state'>
-                        <div style='display:grid;grid-template-columns:repeat(3,1fr);gap:12px'>
+                        <div class='form-grid'>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Train ID:</label>
-                                <input type='text' name='train_id' value='""" + html.escape(train_id) + """' placeholder='e.g. 123A45678' style='padding:6px;width:100%'>
+                                <label>Train ID:</label>
+                                <input type='text' name='train_id' value='""" + html.escape(train_id) + """' placeholder='e.g. 123A45678'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Headcode:</label>
-                                <input type='text' name='headcode' value='""" + html.escape(headcode) + """' placeholder='e.g. 2C90' style='padding:6px;width:100%'>
+                                <label>Headcode:</label>
+                                <input type='text' name='headcode' value='""" + html.escape(headcode) + """' placeholder='e.g. 2C90'>
                             </div>
                             <div>
-                                <label style='font-weight:600;display:block;margin-bottom:4px'>Location:</label>
-                                <input type='text' name='location' value='""" + html.escape(location) + """' placeholder='e.g. Clapham' style='padding:6px;width:100%'>
+                                <label>Location:</label>
+                                <input type='text' name='location' value='""" + html.escape(location) + """' placeholder='e.g. Clapham'>
                             </div>
                         </div>
-                        <div style='margin-top:12px'>
-                            <button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;cursor:pointer;margin-right:8px'>Apply Filters</button>
-                            <a href='/trust?view=state' style='padding:8px 16px;background:#eee;color:#222;text-decoration:none;border-radius:6px;font-weight:600'>Clear Filters</a>
+                        <div class='form-actions'>
+                            <button type='submit'>Apply Filters</button>
+                            <a href='/trust?view=state' class='button outline'>Clear Filters</a>
                         </div>
                     </form>
                 """)
@@ -2044,13 +2112,13 @@ filterInput.addEventListener('input', updateFilter);
                     body.append(f"<p class='dim'>Showing {len(rows)} train(s)</p>")
                     body.append("<table>")
                     body.append("<tr>")
-                    body.append(f"<th><a href='{sort_url('train_id')}' style='color:inherit;text-decoration:none'>Train ID{sort_indicator('train_id')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('headcode')}' style='color:inherit;text-decoration:none'>Headcode{sort_indicator('headcode')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('uid')}' style='color:inherit;text-decoration:none'>UID{sort_indicator('uid')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('toc')}' style='color:inherit;text-decoration:none'>TOC{sort_indicator('toc')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('time')}' style='color:inherit;text-decoration:none'>Last Event Time{sort_indicator('time')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('location')}' style='color:inherit;text-decoration:none'>Last Location{sort_indicator('location')}</a></th>")
-                    body.append(f"<th><a href='{sort_url('delay')}' style='color:inherit;text-decoration:none'>Delay (min){sort_indicator('delay')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('train_id')}'>Train ID{sort_indicator('train_id')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('headcode')}'>Headcode{sort_indicator('headcode')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('uid')}'>UID{sort_indicator('uid')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('toc')}'>TOC{sort_indicator('toc')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('time')}'>Last Event Time{sort_indicator('time')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('location')}'>Last Location{sort_indicator('location')}</a></th>")
+                    body.append(f"<th><a href='{sort_url('delay')}'>Delay (min){sort_indicator('delay')}</a></th>")
                     body.append("<th>Actions</th>")
                     body.append("</tr>")
                     for r in rows:
@@ -2117,7 +2185,7 @@ filterInput.addEventListener('input', updateFilter);
         if view == "state":
             # Show vstp_state (simplified view)
             body.append("<h2>VSTP State Summary</h2>")
-            body.append("<p><a href='/vstp?view=schedules'>Switch to Detailed Schedules View</a></p>")
+            body.append(_tabs(("State summary", "/vstp?view=state", True), ("Detailed schedules", "/vstp?view=schedules", False)))
             
             sql = "SELECT uid, headcode, start_date, end_date FROM vstp_state WHERE 1=1"
             params = []
@@ -2156,20 +2224,20 @@ filterInput.addEventListener('input', updateFilter);
         else:
             # Show vstp_schedules with locations
             body.append("<h2>VSTP Schedules</h2>")
-            body.append("<p><a href='/vstp?view=state'>Switch to State Summary View</a></p>")
+            body.append(_tabs(("State summary", "/vstp?view=state", False), ("Detailed schedules", "/vstp?view=schedules", True)))
             
             # Add filter form
-            body.append("<div style='background:#f7f9fc;padding:15px;border-radius:8px;margin:15px 0'>")
-            body.append("<form method='get' action='/vstp' style='display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px'>")
+            body.append("<div class='card'>")
+            body.append("<form method='get' action='/vstp' class='form-grid'>")
             body.append(f"<input type='hidden' name='view' value='schedules'/>")
-            body.append(f"<div><label style='font-size:12px;color:#666'>UID:</label><br/><input type='text' name='uid' value='{html.escape(uid)}' placeholder='Schedule UID' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-            body.append(f"<div><label style='font-size:12px;color:#666'>Headcode:</label><br/><input type='text' name='headcode' value='{html.escape(headcode)}' placeholder='Train headcode' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-            body.append(f"<div><label style='font-size:12px;color:#666'>Status:</label><br/><input type='text' name='status' value='{html.escape(status)}' placeholder='Train status' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-            body.append(f"<div><label style='font-size:12px;color:#666'>Category:</label><br/><input type='text' name='category' value='{html.escape(category)}' placeholder='Category' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-            body.append(f"<div><label style='font-size:12px;color:#666'>Start Date From:</label><br/><input type='date' name='start_date_from' value='{html.escape(start_date_from)}' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-            body.append(f"<div><label style='font-size:12px;color:#666'>Start Date To:</label><br/><input type='date' name='start_date_to' value='{html.escape(start_date_to)}' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-            body.append("<div style='grid-column:span 2'><button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:4px;cursor:pointer;margin-right:8px'>Apply Filters</button>")
-            body.append("<a href='/vstp?view=schedules' style='padding:8px 16px;background:#eee;color:#333;border:0;border-radius:4px;text-decoration:none;display:inline-block'>Clear Filters</a></div>")
+            body.append(f"<div><label>UID:</label><input type='text' name='uid' value='{html.escape(uid)}' placeholder='Schedule UID'/></div>")
+            body.append(f"<div><label>Headcode:</label><input type='text' name='headcode' value='{html.escape(headcode)}' placeholder='Train headcode'/></div>")
+            body.append(f"<div><label>Status:</label><input type='text' name='status' value='{html.escape(status)}' placeholder='Train status'/></div>")
+            body.append(f"<div><label>Category:</label><input type='text' name='category' value='{html.escape(category)}' placeholder='Category'/></div>")
+            body.append(f"<div><label>Start Date From:</label><input type='date' name='start_date_from' value='{html.escape(start_date_from)}'/></div>")
+            body.append(f"<div><label>Start Date To:</label><input type='date' name='start_date_to' value='{html.escape(start_date_to)}'/></div>")
+            body.append("<div class='full form-actions'><button type='submit'>Apply Filters</button>")
+            body.append("<a href='/vstp?view=schedules' class='button outline'>Clear Filters</a></div>")
             body.append("</form></div>")
             
             sql = """SELECT uid, schedule_start_date, schedule_end_date, transaction_type, 
@@ -2231,7 +2299,7 @@ filterInput.addEventListener('input', updateFilter);
                         arrow = ""
                         if sort_by == column:
                             arrow = " ↓" if sort_dir == "DESC" else " ↑"
-                        return f"<a href='/vstp?{urlencode(params_dict)}' style='color:inherit;text-decoration:none'>{label}{arrow}</a>"
+                        return f"<a href='/vstp?{urlencode(params_dict)}'>{label}{arrow}</a>"
                     
                     body.append("<table>")
                     body.append(f"<tr><th>{sort_link('uid', 'UID')}</th><th>{sort_link('schedule_start_date', 'Start Date')}</th><th>{sort_link('schedule_end_date', 'End Date')}</th><th>{sort_link('transaction_type', 'Type')}</th><th>{sort_link('train_status', 'Status')}</th><th>Signalling ID</th><th>Service Code</th><th>{sort_link('CIF_train_category', 'Category')}</th><th>Power</th><th>{sort_link('created_at_utc', 'Created')}</th></tr>")
@@ -2259,13 +2327,13 @@ filterInput.addEventListener('input', updateFilter);
                     
                     # Add pagination controls
                     if total_pages > 1:
-                        body.append("<div style='margin:20px 0;text-align:center'>")
+                        body.append("<div class='pagination'>")
                         # Preserve filter params in pagination
                         page_params = {k: v for k, v in request.args.items() if k != 'page'}
                         
                         if page > 1:
                             page_params['page'] = str(page - 1)
-                            body.append(f"<a href='/vstp?{urlencode(page_params)}' style='padding:8px 12px;margin:0 4px;background:#0b5cff;color:white;text-decoration:none;border-radius:4px'>← Previous</a>")
+                            body.append(f"<a href='/vstp?{urlencode(page_params)}' class='button outline sm'>← Previous</a>")
                         
                         # Show page numbers
                         start_page = max(1, page - 2)
@@ -2273,14 +2341,14 @@ filterInput.addEventListener('input', updateFilter);
                         
                         for p in range(start_page, end_page + 1):
                             if p == page:
-                                body.append(f"<span style='padding:8px 12px;margin:0 4px;background:#333;color:white;border-radius:4px'>{p}</span>")
+                                body.append(f"<span class='button sm' aria-current='page'>{p}</span>")
                             else:
                                 page_params['page'] = str(p)
-                                body.append(f"<a href='/vstp?{urlencode(page_params)}' style='padding:8px 12px;margin:0 4px;background:#eee;color:#333;text-decoration:none;border-radius:4px'>{p}</a>")
+                                body.append(f"<a href='/vstp?{urlencode(page_params)}' class='button outline sm'>{p}</a>")
                         
                         if page < total_pages:
                             page_params['page'] = str(page + 1)
-                            body.append(f"<a href='/vstp?{urlencode(page_params)}' style='padding:8px 12px;margin:0 4px;background:#0b5cff;color:white;text-decoration:none;border-radius:4px'>Next →</a>")
+                            body.append(f"<a href='/vstp?{urlencode(page_params)}' class='button outline sm'>Next →</a>")
                         
                         body.append("</div>")
                     
@@ -2367,17 +2435,17 @@ filterInput.addEventListener('input', updateFilter);
         body.append("<p>Schedules loaded from daily Train Operating Company (TOC) downloads.</p>")
         
         # Add filter form
-        body.append("<div style='background:#f7f9fc;padding:15px;border-radius:8px;margin:15px 0'>")
-        body.append("<form method='get' action='/cif' style='display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px'>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>UID:</label><br/><input type='text' name='uid' value='{html.escape(uid)}' placeholder='Schedule UID' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>Headcode:</label><br/><input type='text' name='headcode' value='{html.escape(headcode)}' placeholder='Train headcode' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>TOC Code:</label><br/><input type='text' name='toc_code' value='{html.escape(toc_code)}' placeholder='TOC code' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>Status:</label><br/><input type='text' name='status' value='{html.escape(status)}' placeholder='Train status' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>Category:</label><br/><input type='text' name='category' value='{html.escape(category)}' placeholder='Category' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>Start Date From:</label><br/><input type='date' name='start_date_from' value='{html.escape(start_date_from)}' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append(f"<div><label style='font-size:12px;color:#666'>Start Date To:</label><br/><input type='date' name='start_date_to' value='{html.escape(start_date_to)}' style='width:100%;padding:6px;border:1px solid #ddd;border-radius:4px'/></div>")
-        body.append("<div style='grid-column:span 2'><button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:4px;cursor:pointer;margin-right:8px'>Apply Filters</button>")
-        body.append("<a href='/cif' style='padding:8px 16px;background:#eee;color:#333;border:0;border-radius:4px;text-decoration:none;display:inline-block'>Clear Filters</a></div>")
+        body.append("<div class='card'>")
+        body.append("<form method='get' action='/cif' class='form-grid'>")
+        body.append(f"<div><label>UID:</label><input type='text' name='uid' value='{html.escape(uid)}' placeholder='Schedule UID'/></div>")
+        body.append(f"<div><label>Headcode:</label><input type='text' name='headcode' value='{html.escape(headcode)}' placeholder='Train headcode'/></div>")
+        body.append(f"<div><label>TOC Code:</label><input type='text' name='toc_code' value='{html.escape(toc_code)}' placeholder='TOC code'/></div>")
+        body.append(f"<div><label>Status:</label><input type='text' name='status' value='{html.escape(status)}' placeholder='Train status'/></div>")
+        body.append(f"<div><label>Category:</label><input type='text' name='category' value='{html.escape(category)}' placeholder='Category'/></div>")
+        body.append(f"<div><label>Start Date From:</label><input type='date' name='start_date_from' value='{html.escape(start_date_from)}'/></div>")
+        body.append(f"<div><label>Start Date To:</label><input type='date' name='start_date_to' value='{html.escape(start_date_to)}'/></div>")
+        body.append("<div class='full form-actions'><button type='submit'>Apply Filters</button>")
+        body.append("<a href='/cif' class='button outline'>Clear Filters</a></div>")
         body.append("</form></div>")
         
         sql = """SELECT uid, schedule_start_date, schedule_end_date, toc_code, transaction_type, 
@@ -2446,7 +2514,7 @@ filterInput.addEventListener('input', updateFilter);
                     arrow = ""
                     if sort_by == column:
                         arrow = " ↓" if sort_dir == "DESC" else " ↑"
-                    return f"<a href='/cif?{urlencode(params_dict)}' style='color:inherit;text-decoration:none'>{label}{arrow}</a>"
+                    return f"<a href='/cif?{urlencode(params_dict)}'>{label}{arrow}</a>"
                 
                 body.append("<table>")
                 body.append(f"<tr><th>{sort_link('uid', 'UID')}</th><th>{sort_link('CIF_headcode', 'Headcode')}</th><th>{sort_link('toc_code', 'TOC')}</th><th>{sort_link('schedule_start_date', 'Start Date')}</th><th>{sort_link('schedule_end_date', 'End Date')}</th><th>{sort_link('transaction_type', 'Type')}</th><th>{sort_link('train_status', 'Status')}</th><th>{sort_link('CIF_train_category', 'Category')}</th><th>Power</th><th>STP</th><th>{sort_link('created_at_utc', 'Created')}</th></tr>")
@@ -2475,13 +2543,13 @@ filterInput.addEventListener('input', updateFilter);
                 
                 # Add pagination controls
                 if total_pages > 1:
-                    body.append("<div style='margin:20px 0;text-align:center'>")
+                    body.append("<div class='pagination'>")
                     # Preserve filter params in pagination
                     page_params = {k: v for k, v in request.args.items() if k != 'page'}
                     
                     if page > 1:
                         page_params['page'] = str(page - 1)
-                        body.append(f"<a href='/cif?{urlencode(page_params)}' style='padding:8px 12px;margin:0 4px;background:#0b5cff;color:white;text-decoration:none;border-radius:4px'>← Previous</a>")
+                        body.append(f"<a href='/cif?{urlencode(page_params)}' class='button outline sm'>← Previous</a>")
                     
                     # Show page numbers
                     start_page = max(1, page - 2)
@@ -2489,14 +2557,14 @@ filterInput.addEventListener('input', updateFilter);
                     
                     for p in range(start_page, end_page + 1):
                         if p == page:
-                            body.append(f"<span style='padding:8px 12px;margin:0 4px;background:#333;color:white;border-radius:4px'>{p}</span>")
+                            body.append(f"<span class='button sm' aria-current='page'>{p}</span>")
                         else:
                             page_params['page'] = str(p)
-                            body.append(f"<a href='/cif?{urlencode(page_params)}' style='padding:8px 12px;margin:0 4px;background:#eee;color:#333;text-decoration:none;border-radius:4px'>{p}</a>")
+                            body.append(f"<a href='/cif?{urlencode(page_params)}' class='button outline sm'>{p}</a>")
                     
                     if page < total_pages:
                         page_params['page'] = str(page + 1)
-                        body.append(f"<a href='/cif?{urlencode(page_params)}' style='padding:8px 12px;margin:0 4px;background:#0b5cff;color:white;text-decoration:none;border-radius:4px'>Next →</a>")
+                        body.append(f"<a href='/cif?{urlencode(page_params)}' class='button outline sm'>Next →</a>")
                     
                     body.append("</div>")
                 
@@ -2558,17 +2626,17 @@ filterInput.addEventListener('input', updateFilter);
                 body.append(f"<p class='dim'>Showing {len(rows)} TOC(s)</p>")
                 
                 # Add search filter box
-                body.append("<div style='margin:10px 0'><input type='text' id='tableFilter' placeholder='Filter by TOC name, code, sector...' style='padding:8px;width:300px;border:1px solid #ccc;border-radius:4px'/> <span id='filterCount' style='margin-left:10px;color:#6c757d'></span></div>")
+                body.append("<div class='table-filter'><input type='text' id='tableFilter' placeholder='Filter by TOC name, code, sector...' aria-label='Filter rows'/> <span id='filterCount' class='dim' role='status'></span></div>")
                 
                 # Table with sortable headers
                 body.append("<table id='tocTable'><thead><tr>")
-                body.append("<th onclick='sortTable(0)' style='cursor:pointer'>TOC Name <span id='sort0'></span></th>")
-                body.append("<th onclick='sortTable(1)' style='cursor:pointer'>TOC Code <span id='sort1'></span></th>")
-                body.append("<th onclick='sortTable(2)' style='cursor:pointer'>Business Code <span id='sort2'></span></th>")
-                body.append("<th onclick='sortTable(3)' style='cursor:pointer'>Sector Code <span id='sort3'></span></th>")
-                body.append("<th onclick='sortTable(4)' style='cursor:pointer'>ATOC Code <span id='sort4'></span></th>")
-                body.append("<th onclick='sortTable(5)' style='cursor:pointer'>Sector <span id='sort5'></span></th>")
-                body.append("<th onclick='sortTable(6)' style='cursor:pointer'>Last Updated <span id='sort6'></span></th>")
+                body.append("<th onclick='sortTable(0)'>TOC Name <span id='sort0'></span></th>")
+                body.append("<th onclick='sortTable(1)'>TOC Code <span id='sort1'></span></th>")
+                body.append("<th onclick='sortTable(2)'>Business Code <span id='sort2'></span></th>")
+                body.append("<th onclick='sortTable(3)'>Sector Code <span id='sort3'></span></th>")
+                body.append("<th onclick='sortTable(4)'>ATOC Code <span id='sort4'></span></th>")
+                body.append("<th onclick='sortTable(5)'>Sector <span id='sort5'></span></th>")
+                body.append("<th onclick='sortTable(6)'>Last Updated <span id='sort6'></span></th>")
                 body.append("</tr></thead><tbody>")
                 
                 for r in rows:
@@ -2721,27 +2789,27 @@ filterInput.addEventListener('input', updateFilter);
         body.append("These mappings help constrain candidate schedules when matching berth events to trains.</p>")
         
         # Add new mapping form
-        body.append("<div style='background:#f7f9fc;padding:15px;margin:20px 0;border-radius:6px'>")
-        body.append("<h3 style='margin-top:0'>Add New Mapping</h3>")
-        body.append("<form method='post' action='/toc-td-areas'>")
+        body.append("<div class='card'>")
+        body.append("<h3>Add New Mapping</h3>")
+        body.append("<form method='post' action='/toc-td-areas' class='form-inline'>")
         body.append("<input type='hidden' name='action' value='add'/>")
         
         # Get available TOCs for dropdown
         try:
             toc_rows = q("SELECT toc_code, toc_name FROM toc_reference ORDER BY toc_code")
-            body.append("<label>TOC: <select name='toc_code' required style='padding:6px;margin:0 10px 0 5px'>")
+            body.append("<label>TOC: <select name='toc_code' required>")
             body.append("<option value=''>Select TOC...</option>")
             for toc_row in toc_rows:
                 body.append(f"<option value='{toc_row['toc_code']}'>{toc_row['toc_code']} - {toc_row['toc_name']}</option>")
             body.append("</select></label>")
         except Exception as e:
             logger.error(f"Error loading TOCs: {e}")
-            body.append("<label>TOC: <input name='toc_code' required placeholder='e.g., SW' style='padding:6px;margin:0 10px 0 5px' size='4'/></label>")
+            body.append("<label>TOC: <input name='toc_code' required placeholder='e.g., SW' size='4'/></label>")
         
-        body.append("<label>TD Area: <input name='td_area' required placeholder='e.g., EK' style='padding:6px;margin:0 10px 0 5px' size='4' maxlength='2'/></label>")
-        body.append("<label><input type='checkbox' name='is_primary'/> Primary</label>")
-        body.append("<label style='margin-left:10px'>Notes: <input name='notes' placeholder='Optional notes' style='padding:6px;width:200px'/></label>")
-        body.append("<button type='submit' style='padding:6px 12px;margin-left:10px;background:#0b5cff;color:white;border:0;border-radius:4px;cursor:pointer'>Add Mapping</button>")
+        body.append("<label>TD Area: <input name='td_area' required placeholder='e.g., EK' size='4' maxlength='2'/></label>")
+        body.append("<label class='check'><input type='checkbox' name='is_primary'/> Primary</label>")
+        body.append("<label>Notes: <input name='notes' placeholder='Optional notes'/></label>")
+        body.append("<button type='submit'>Add Mapping</button>")
         body.append("</form>")
         body.append("</div>")
         
@@ -2757,15 +2825,15 @@ filterInput.addEventListener('input', updateFilter);
                 body.append(f"<p class='dim'>Showing {len(rows)} mapping(s)</p>")
                 
                 # Add search filter box
-                body.append("<div style='margin:10px 0'><input type='text' id='tableFilter' placeholder='Filter by TOC, TD area...' style='padding:8px;width:300px;border:1px solid #ccc;border-radius:4px'/> <span id='filterCount' style='margin-left:10px;color:#6c757d'></span></div>")
+                body.append("<div class='table-filter'><input type='text' id='tableFilter' placeholder='Filter by TOC, TD area...' aria-label='Filter rows'/> <span id='filterCount' class='dim' role='status'></span></div>")
                 
                 # Table with sortable headers
                 body.append("<table id='mappingTable'><thead><tr>")
-                body.append("<th onclick='sortTable(0)' style='cursor:pointer'>TOC <span id='sort0'></span></th>")
-                body.append("<th onclick='sortTable(1)' style='cursor:pointer'>TD Area <span id='sort1'></span></th>")
-                body.append("<th onclick='sortTable(2)' style='cursor:pointer'>Primary <span id='sort2'></span></th>")
-                body.append("<th onclick='sortTable(3)' style='cursor:pointer'>Source <span id='sort3'></span></th>")
-                body.append("<th onclick='sortTable(4)' style='cursor:pointer'>Confidence <span id='sort4'></span></th>")
+                body.append("<th onclick='sortTable(0)'>TOC <span id='sort0'></span></th>")
+                body.append("<th onclick='sortTable(1)'>TD Area <span id='sort1'></span></th>")
+                body.append("<th onclick='sortTable(2)'>Primary <span id='sort2'></span></th>")
+                body.append("<th onclick='sortTable(3)'>Source <span id='sort3'></span></th>")
+                body.append("<th onclick='sortTable(4)'>Confidence <span id='sort4'></span></th>")
                 body.append("<th>Notes</th>")
                 body.append("<th>Action</th>")
                 body.append("</tr></thead><tbody>")
@@ -2779,11 +2847,11 @@ filterInput.addEventListener('input', updateFilter);
                     body.append(f"<td>{r['confidence'] if r['confidence'] is not None else ''}</td>")
                     body.append(f"<td>{r['notes'] or ''}</td>")
                     body.append("<td>")
-                    body.append("<form method='post' action='/toc-td-areas' style='display:inline'>")
+                    body.append("<form method='post' action='/toc-td-areas'>")
                     body.append("<input type='hidden' name='action' value='delete'/>")
                     body.append(f"<input type='hidden' name='toc_code' value='{r['toc_code']}'/>")
                     body.append(f"<input type='hidden' name='td_area' value='{r['td_area']}'/>")
-                    body.append("<button type='submit' onclick='return confirm(\"Delete this mapping?\")' style='padding:4px 8px;background:#dc3545;color:white;border:0;border-radius:4px;cursor:pointer;font-size:12px'>Delete</button>")
+                    body.append("<button type='submit' onclick='return confirm(\"Delete this mapping?\")' class='danger sm'>Delete</button>")
                     body.append("</form>")
                     body.append("</td>")
                     body.append("</tr>")
@@ -2999,19 +3067,6 @@ filterInput.addEventListener('input', updateFilter);
     @app.get("/stats")
     def stats():
         body = ["<h2>Stats</h2>"]
-        # Inline CSS for simple cards (keeps style self-contained like other pages)
-        body.append("""
-        <style>
-          .stat-row { display:flex; flex-wrap:wrap; gap:12px; margin-bottom:16px; }
-          .stat-card { background:#fff; border:1px solid #e6e9ef; padding:12px; border-radius:8px; min-width:220px; flex:1 1 220px; box-shadow: 0 1px 2px rgba(0,0,0,0.03); }
-          .stat-card h3 { margin:0 0 8px 0; font-size:14px; }
-          .top-list { font-size:13px; margin:0; padding-left:18px; color:#222; }
-          .chart-wrap { display:flex; gap:16px; flex-wrap:wrap; }
-          .chart-card { flex:1 1 420px; min-width:320px; background:#fff; padding:12px; border-radius:8px; border:1px solid #eee; }
-          .dim { color:#666; margin-bottom:8px; }
-        </style>
-        """)
-    
         try:
             # basic totals (existing)
             counts = q("""
@@ -3066,36 +3121,36 @@ filterInput.addEventListener('input', updateFilter);
     
             # Compose summary cards
             body.append("<div class='stat-row'>")
-            body.append(f"<div class='stat-card'><h3>Total tracked trains</h3><div class='dim'>{counts['td_state']}</div></div>")
-            body.append(f"<div class='stat-card'><h3>Total berth events</h3><div class='dim'>{counts['td_berth_events']}</div></div>")
-            body.append(f"<div class='stat-card'><h3>Total signal events</h3><div class='dim'>{counts['td_signal_events']}</div></div>")
-            body.append(f"<div class='stat-card'><h3>S-Class correlations</h3><div class='dim'>{counts['td_sclass_obs']} observations / {counts['td_sclass_scores']} scores</div></div>")
+            body.append(f"<div class='card stat-card'><h3>Total tracked trains</h3><div class='stat-value'>{counts['td_state']:,}</div></div>")
+            body.append(f"<div class='card stat-card'><h3>Total berth events</h3><div class='stat-value'>{counts['td_berth_events']:,}</div></div>")
+            body.append(f"<div class='card stat-card'><h3>Total signal events</h3><div class='stat-value'>{counts['td_signal_events']:,}</div></div>")
+            body.append(f"<div class='card stat-card'><h3>S-Class correlations</h3><div class='stat-value'>{counts['td_sclass_obs']:,}</div><div class='dim'>observations, {counts['td_sclass_scores']:,} scores</div></div>")
             body.append("</div>")
     
             # Top lists
             body.append("<div class='stat-row'>")
             # Signals
-            s_html = "<div class='stat-card'><h3>Top 10 Signal Addresses</h3><ol class='top-list'>"
+            s_html = "<div class='card stat-card'><h3>Top 10 Signal Addresses</h3><ol class='top-list'>"
             for r in top_signals:
-                s_html += f"<li>{r['address']} — {r['cnt']}</li>"
+                s_html += f"<li><span>{r['address']}</span><span>{r['cnt']}</span></li>"
             s_html += "</ol></div>"
             body.append(s_html)
             # Berths
-            b_html = "<div class='stat-card'><h3>Top 10 Berths</h3><ol class='top-list'>"
+            b_html = "<div class='card stat-card'><h3>Top 10 Berths</h3><ol class='top-list'>"
             for r in top_berths:
-                b_html += f"<li>{r['berth']} — {r['total']}</li>"
+                b_html += f"<li><span>{r['berth']}</span><span>{r['total']}</span></li>"
             b_html += "</ol></div>"
             body.append(b_html)
             # Areas
-            a_html = "<div class='stat-card'><h3>Top 10 Areas</h3><ol class='top-list'>"
+            a_html = "<div class='card stat-card'><h3>Top 10 Areas</h3><ol class='top-list'>"
             for r in top_areas:
-                a_html += f"<li>{r['td_area']} — {r['cnt']}</li>"
+                a_html += f"<li><span>{r['td_area']}</span><span>{r['cnt']}</span></li>"
             a_html += "</ol></div>"
             body.append(a_html)
             # Headcodes
-            h_html = "<div class='stat-card'><h3>Top 10 Headcodes</h3><ol class='top-list'>"
+            h_html = "<div class='card stat-card'><h3>Top 10 Headcodes</h3><ol class='top-list'>"
             for r in top_headcodes:
-                h_html += f"<li>{r['headcode']} — {r['cnt']}</li>"
+                h_html += f"<li><span>{r['headcode']}</span><span>{r['cnt']}</span></li>"
             h_html += "</ol></div>"
             body.append(h_html)
     
@@ -3104,11 +3159,11 @@ filterInput.addEventListener('input', updateFilter);
             # Charts area (Chart.js via CDN)
             body.append("""
             <div class='chart-wrap'>
-              <div class='chart-card'>
+              <div class='card chart-card'>
                 <h3>Messages per second (last 5 min)</h3>
                 <canvas id='msgRateChart' height='160'></canvas>
               </div>
-              <div class='chart-card'>
+              <div class='card chart-card'>
                 <h3>Records inserted per minute (last 60 min)</h3>
                 <canvas id='recordsChart' height='160'></canvas>
               </div>
@@ -3121,14 +3176,24 @@ filterInput.addEventListener('input', updateFilter);
                 const m = await fetch('/api/stats/messages-per-second').then(r=>r.json());
                 const r = await fetch('/api/stats/records-per-minute').then(r=>r.json());
     
+                const css = getComputedStyle(document.documentElement);
+                const tone = (name) => css.getPropertyValue(name).trim();
+                Chart.defaults.color = tone('--muted-foreground');
+                Chart.defaults.borderColor = tone('--border');
+                Chart.defaults.animation = false;
+                const options = { responsive:true, plugins:{ legend:{display:false} }, scales:{ x:{display:false}, y:{beginAtZero:true} } };
+                // Chart.js refuses to draw on a canvas that still has a chart.
+                window.msgRateChart?.destroy?.();
+                window.recordsChart?.destroy?.();
+
                 const ctx1 = document.getElementById('msgRateChart').getContext('2d');
                 window.msgRateChart = new Chart(ctx1, {
                   type: 'line',
                   data: {
                     labels: m.labels,
-                    datasets: [{ label: 'msgs/sec', data: m.data, borderColor: '#1976d2', backgroundColor:'rgba(25,118,210,0.06)', fill:true, pointRadius:0 }]
+                    datasets: [{ label: 'msgs/sec', data: m.data, borderColor: tone('--chart-1'), borderWidth: 2, pointRadius:0 }]
                   },
-                  options: { responsive:true, scales:{ x:{display:false}, y:{beginAtZero:true} } }
+                  options
                 });
     
                 const ctx2 = document.getElementById('recordsChart').getContext('2d');
@@ -3136,15 +3201,16 @@ filterInput.addEventListener('input', updateFilter);
                   type: 'bar',
                   data: {
                     labels: r.labels,
-                    datasets: [{ label: 'records/min', data: r.data, backgroundColor:'#4caf50' }]
+                    datasets: [{ label: 'records/min', data: r.data, backgroundColor: tone('--chart-2'), borderRadius: 4 }]
                   },
-                  options: { responsive:true, scales:{ x:{display:false}, y:{beginAtZero:true} } }
+                  options
                 });
               } catch (err) {
                 console.error('Chart draw error', err);
               }
             }
             drawCharts();
+            document.addEventListener('themechange', drawCharts);
             // Optionally refresh charts every 30s
             setInterval(drawCharts, 30 * 1000);
             </script>
@@ -3425,7 +3491,7 @@ filterInput.addEventListener('input', updateFilter);
                 parts.append(corridor.render_corridor_html(result, direction))
             except DB_ERRORS:
                 logger.exception("Web dashboard: Error building corridor view")
-                parts.append("<p style='color:red'>Unable to build the corridor view; see the log for details.</p>")
+                parts.append("<p class='alert error'>Unable to build the corridor view; see the log for details.</p>")
         return "".join(parts)
 
     @app.get("/signal-mappings")
@@ -3623,18 +3689,18 @@ filterInput.addEventListener('input', updateFilter);
             body.append("</p>")
             
             # Summary statistics
-            body.append("<div style='background:#f7f9fc;padding:12px;border-radius:6px;margin:12px 0'>")
-            body.append(f"<p style='margin:4px 0'><b>Total Mappings:</b> {summary['total_mappings']} | ")
+            body.append("<div class='card'>")
+            body.append(f"<p><b>Total Mappings:</b> {summary['total_mappings']} | ")
             body.append(f"<b>TD Areas:</b> {summary['total_areas']} | ")
             body.append(f"<b>Unique Addresses:</b> {summary['total_addresses']} | ")
             body.append(f"<b>Total Observations:</b> {summary['total_observations']}</p>")
             if summary['avg_score']:
-                body.append(f"<p style='margin:4px 0'><b>Avg Score:</b> {summary['avg_score']:.3f} | ")
+                body.append(f"<p><b>Avg Score:</b> {summary['avg_score']:.3f} | ")
                 body.append(f"<b>Max Score:</b> {summary['max_score']:.3f}</p>")
             body.append("</div>")
             
             # Area pills
-            body.append("<div style='margin:12px 0'>Quick filter: ")
+            body.append("<div class='pills'>Quick filter: ")
             for area_row in areas:
                 area = area_row[0]
                 body.append(f"<a class='pill' href='/signal-mappings?area={area}'>{area}</a>")
@@ -3642,38 +3708,38 @@ filterInput.addEventListener('input', updateFilter);
             
             # Filter form
             body.append("<h3>Filters</h3>")
-            body.append("<p class='dim' style='margin-bottom:8px'>Use * or % as wildcards in berth fields (e.g., '01*' or '%52')</p>")
+            body.append("<p class='dim'>Use * or % as wildcards in berth fields (e.g., '01*' or '%52')</p>")
             body.append("""
-                <form method='get' style='background:#f7f9fc;padding:15px;border-radius:6px;margin-bottom:16px'>
-                    <div style='display:grid;grid-template-columns:repeat(3,1fr);gap:12px'>
+                <form method='get' class='card'>
+                    <div class='form-grid'>
                         <div>
-                            <label style='font-weight:600;display:block;margin-bottom:4px'>TD Area:</label>
-                            <input type='text' name='area' value='""" + td_area_filter + """' placeholder='e.g. EK' style='padding:6px;width:100%'>
+                            <label>TD Area:</label>
+                            <input type='text' name='area' value='""" + html.escape(td_area_filter) + """' placeholder='e.g. EK'>
                         </div>
                         <div>
-                            <label style='font-weight:600;display:block;margin-bottom:4px'>Signal Address:</label>
-                            <input type='text' name='address' value='""" + address_filter + """' placeholder='e.g. 87701' style='padding:6px;width:100%'>
+                            <label>Signal Address:</label>
+                            <input type='text' name='address' value='""" + html.escape(address_filter) + """' placeholder='e.g. 87701'>
                         </div>
                         <div>
-                            <label style='font-weight:600;display:block;margin-bottom:4px'>From Berth <span style='color:#6c757d;font-weight:400'>(supports wildcards)</span>:</label>
-                            <input type='text' name='from_berth' value='""" + from_berth_filter + """' placeholder='e.g. 0152 or 01*' style='padding:6px;width:100%'>
+                            <label>From Berth <span>(supports wildcards)</span>:</label>
+                            <input type='text' name='from_berth' value='""" + html.escape(from_berth_filter) + """' placeholder='e.g. 0152 or 01*'>
                         </div>
                         <div>
-                            <label style='font-weight:600;display:block;margin-bottom:4px'>To Berth <span style='color:#6c757d;font-weight:400'>(supports wildcards)</span>:</label>
-                            <input type='text' name='to_berth' value='""" + to_berth_filter + """' placeholder='e.g. 0154 or %54' style='padding:6px;width:100%'>
+                            <label>To Berth <span>(supports wildcards)</span>:</label>
+                            <input type='text' name='to_berth' value='""" + html.escape(to_berth_filter) + """' placeholder='e.g. 0154 or %54'>
                         </div>
                         <div>
-                            <label style='font-weight:600;display:block;margin-bottom:4px'>Min Score:</label>
-                            <input type='number' step='0.01' name='min_score' value='""" + min_score + """' placeholder='e.g. 0.5' style='padding:6px;width:100%'>
+                            <label>Min Score:</label>
+                            <input type='number' step='0.01' name='min_score' value='""" + html.escape(min_score) + """' placeholder='e.g. 0.5'>
                         </div>
                         <div>
-                            <label style='font-weight:600;display:block;margin-bottom:4px'>Min Observations:</label>
-                            <input type='number' name='min_obs' value='""" + min_obs + """' placeholder='e.g. 5' style='padding:6px;width:100%'>
+                            <label>Min Observations:</label>
+                            <input type='number' name='min_obs' value='""" + html.escape(min_obs) + """' placeholder='e.g. 5'>
                         </div>
                     </div>
-                    <div style='margin-top:12px'>
-                        <button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;cursor:pointer;margin-right:8px'>Apply Filters</button>
-                        <a href='/signal-mappings' style='padding:8px 16px;background:#eee;color:#222;text-decoration:none;border-radius:6px;font-weight:600'>Clear Filters</a>
+                    <div class='form-actions'>
+                        <button type='submit'>Apply Filters</button>
+                        <a href='/signal-mappings' class='button outline'>Clear Filters</a>
                     </div>
                 </form>
             """)
@@ -3714,24 +3780,24 @@ filterInput.addEventListener('input', updateFilter);
                 return ""
             
             if rows:
-                body.append("<table style='font-size:13px'>")
+                body.append("<table>")
                 body.append("<tr>")
-                body.append(f"<th><a href='{sort_url('area')}' style='color:inherit;text-decoration:none'>TD Area{sort_indicator('area')}</a></th>")
-                body.append(f"<th><a href='{sort_url('address')}' style='color:inherit;text-decoration:none'>Signal Address{sort_indicator('address')}</a></th>")
-                body.append(f"<th><a href='{sort_url('from_berth')}' style='color:inherit;text-decoration:none'>From Berth{sort_indicator('from_berth')}</a></th>")
-                body.append(f"<th><a href='{sort_url('to_berth')}' style='color:inherit;text-decoration:none'>To Berth{sort_indicator('to_berth')}</a></th>")
-                body.append(f"<th><a href='{sort_url('score')}' style='color:inherit;text-decoration:none'>Score{sort_indicator('score')}</a></th>")
-                body.append(f"<th><a href='{sort_url('obs_count')}' style='color:inherit;text-decoration:none'>Obs Count{sort_indicator('obs_count')}</a></th>")
-                body.append(f"<th><a href='{sort_url('last_seen')}' style='color:inherit;text-decoration:none'>Last Seen{sort_indicator('last_seen')}</a></th>")
-                body.append(f"<th><a href='{sort_url('location')}' style='color:inherit;text-decoration:none'>Location{sort_indicator('location')}</a></th>")
+                body.append(f"<th><a href='{sort_url('area')}'>TD Area{sort_indicator('area')}</a></th>")
+                body.append(f"<th><a href='{sort_url('address')}'>Signal Address{sort_indicator('address')}</a></th>")
+                body.append(f"<th><a href='{sort_url('from_berth')}'>From Berth{sort_indicator('from_berth')}</a></th>")
+                body.append(f"<th><a href='{sort_url('to_berth')}'>To Berth{sort_indicator('to_berth')}</a></th>")
+                body.append(f"<th><a href='{sort_url('score')}'>Score{sort_indicator('score')}</a></th>")
+                body.append(f"<th><a href='{sort_url('obs_count')}'>Obs Count{sort_indicator('obs_count')}</a></th>")
+                body.append(f"<th><a href='{sort_url('last_seen')}'>Last Seen{sort_indicator('last_seen')}</a></th>")
+                body.append(f"<th><a href='{sort_url('location')}'>Location{sort_indicator('location')}</a></th>")
                 body.append("<th>Last Data</th>")
                 body.append("</tr>")
                 
                 for r in rows:
                     # Format score with color coding
                     score = r['score'] if r['score'] is not None else 0
-                    score_color = '#22c55e' if score > 1.0 else '#f59e0b' if score > 0.5 else '#6b7280'
-                    score_str = f"<span style='color:{score_color};font-weight:600'>{score:.3f}</span>"
+                    score_class = 'score-high' if score > 1.0 else 'score-mid' if score > 0.5 else 'score-low'
+                    score_str = f"<span class='{score_class}'>{score:.3f}</span>"
                     
                     # Format location
                     loc = ""
@@ -3755,7 +3821,7 @@ filterInput.addEventListener('input', updateFilter);
                     body.append(f"<td>{r['to_berth']}</td>")
                     body.append(f"<td>{score_str}</td>")
                     body.append(f"<td>{r['obs_count']}</td>")
-                    body.append(f"<td class='mono dim' style='font-size:12px'>{time_str}</td>")
+                    body.append(f"<td class='mono dim'>{time_str}</td>")
                     body.append(f"<td>{loc}</td>")
                     body.append(f"<td class='dim'>{r['last_data'] if r['last_data'] else ''}</td>")
                     body.append("</tr>")
@@ -3764,7 +3830,7 @@ filterInput.addEventListener('input', updateFilter);
             else:
                 body.append("<p><i>No mappings found matching the current filters.</i></p>")
 
-            body.append("<hr style='margin:28px 0;border:0;border-top:2px solid #eee'>")
+            body.append("<hr>")
             body.append("<h3>Physical Signal Identity Review</h3>")
             body.append(
                 "<p class='dim'>Record reviewed physical signal numbers and locations for S-Class bits. "
@@ -3777,27 +3843,27 @@ filterInput.addEventListener('input', updateFilter);
                 limit=200,
             )
             body.append(
-                "<form method='post' action='/signal-mappings' style='background:#f7f9fc;padding:15px;border-radius:6px;margin-bottom:16px'>"
+                "<form method='post' action='/signal-mappings' class='card'>"
                 "<input type='hidden' name='action' value='create'/>"
-                "<div style='display:grid;grid-template-columns:repeat(4,1fr);gap:12px'>"
-                f"<div><label style='font-weight:600;display:block;margin-bottom:4px'>TD Area:</label><input type='text' name='td_area' value='{html.escape(td_area_filter)}' placeholder='e.g. EK' style='padding:6px;width:100%'></div>"
-                f"<div><label style='font-weight:600;display:block;margin-bottom:4px'>Address:</label><input type='text' name='address' value='{html.escape(address_filter)}' placeholder='e.g. D0' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Byte Offset:</label><input type='number' min='0' name='byte_offset' value='0' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Bit:</label><input type='number' min='0' max='7' name='bit' placeholder='0-7' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Physical Signal No:</label><input type='text' name='physical_signal_number' placeholder='e.g. SN123' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Location:</label><input type='text' name='physical_signal_location' placeholder='e.g. Up platform end' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>From Berth:</label><input type='text' name='from_berth' placeholder='e.g. 0152' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>To Berth:</label><input type='text' name='to_berth' placeholder='e.g. 0153' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Mapping Confidence:</label><input type='number' step='0.01' min='0' max='1' name='mapping_confidence' placeholder='0.80' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Correlation Confidence:</label><input type='number' step='0.01' min='0' max='1' name='correlation_confidence' placeholder='0.95' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Verification Status:</label><input type='text' name='verification_status' value='unknown' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Source:</label><input type='text' name='source' placeholder='manual, import, review' style='padding:6px;width:100%'></div>"
-                "<div><label style='font-weight:600;display:block;margin-bottom:4px'>Reviewer:</label><input type='text' name='reviewer' placeholder='optional' style='padding:6px;width:100%'></div>"
-                "<div style='grid-column:1 / -1'><label style='font-weight:600;display:block;margin-bottom:4px'>Evidence (JSON or free text):</label><textarea name='evidence_json' rows='3' style='padding:6px;width:100%'></textarea></div>"
-                "<div style='grid-column:1 / -1'><label style='font-weight:600;display:block;margin-bottom:4px'>Notes:</label><input type='text' name='notes' placeholder='review notes' style='padding:6px;width:100%;box-sizing:border-box'></div>"
+                "<div class='form-grid'>"
+                f"<div><label>TD Area:</label><input type='text' name='td_area' value='{html.escape(td_area_filter)}' placeholder='e.g. EK'></div>"
+                f"<div><label>Address:</label><input type='text' name='address' value='{html.escape(address_filter)}' placeholder='e.g. D0'></div>"
+                "<div><label>Byte Offset:</label><input type='number' min='0' name='byte_offset' value='0'></div>"
+                "<div><label>Bit:</label><input type='number' min='0' max='7' name='bit' placeholder='0-7'></div>"
+                "<div><label>Physical Signal No:</label><input type='text' name='physical_signal_number' placeholder='e.g. SN123'></div>"
+                "<div><label>Location:</label><input type='text' name='physical_signal_location' placeholder='e.g. Up platform end'></div>"
+                "<div><label>From Berth:</label><input type='text' name='from_berth' placeholder='e.g. 0152'></div>"
+                "<div><label>To Berth:</label><input type='text' name='to_berth' placeholder='e.g. 0153'></div>"
+                "<div><label>Mapping Confidence:</label><input type='number' step='0.01' min='0' max='1' name='mapping_confidence' placeholder='0.80'></div>"
+                "<div><label>Correlation Confidence:</label><input type='number' step='0.01' min='0' max='1' name='correlation_confidence' placeholder='0.95'></div>"
+                "<div><label>Verification Status:</label><input type='text' name='verification_status' value='unknown'></div>"
+                "<div><label>Source:</label><input type='text' name='source' placeholder='manual, import, review'></div>"
+                "<div><label>Reviewer:</label><input type='text' name='reviewer' placeholder='optional'></div>"
+                "<div class='full'><label>Evidence (JSON or free text):</label><textarea name='evidence_json' rows='3'></textarea></div>"
+                "<div class='full'><label>Notes:</label><input type='text' name='notes' placeholder='review notes'></div>"
                 "</div>"
-                "<div style='margin-top:12px'>"
-                "<button type='submit' style='padding:8px 16px;background:#0b5cff;color:white;border:0;border-radius:6px;font-weight:600;cursor:pointer'>Add Mapping</button>"
+                "<div class='form-actions'>"
+                "<button type='submit'>Add Mapping</button>"
                 "</div>"
                 "</form>"
             )
@@ -3805,7 +3871,7 @@ filterInput.addEventListener('input', updateFilter);
                 body.append(
                     f"<p class='dim'>Showing {len(physical_rows)} physical signal mapping(s)</p>"
                 )
-                body.append("<table style='font-size:13px'>")
+                body.append("<table>")
                 body.append(
                     "<tr><th>Status</th><th>TD Area</th><th>Bit</th><th>Signal No.</th><th>Location</th>"
                     "<th>From</th><th>To</th><th>Mapping Conf.</th><th>Correlation Conf.</th>"
@@ -3829,20 +3895,20 @@ filterInput.addEventListener('input', updateFilter);
                     body.append(f"<td>{correlation_conf_text}</td>")
                     body.append(f"<td>{html.escape(row['source'] or '')}</td>")
                     body.append(f"<td>{html.escape(row['reviewer'] or '')}</td>")
-                    body.append(f"<td class='mono dim'>{html.escape(row['evidence_json'] or '')}</td>")
+                    body.append(f"<td class='mono dim wrap'>{html.escape(row['evidence_json'] or '')}</td>")
                     body.append(
                         "<td>"
-                        f"<form method='post' action='/signal-mappings' style='display:inline;margin-right:4px'>"
+                        f"<form method='post' action='/signal-mappings'>"
                         f"<input type='hidden' name='action' value='confirm'/>"
                         f"<input type='hidden' name='mapping_id' value='{row['id']}'/>"
                         f"<input type='hidden' name='reviewer' value='web_ui'/>"
-                        f"<button type='submit' style='padding:4px 8px;background:#d1fae5;color:#065f46;border:0;border-radius:4px;cursor:pointer;font-size:12px'>Confirm</button>"
+                        f"<button type='submit' class='outline sm'>Confirm</button>"
                         f"</form>"
-                        f"<form method='post' action='/signal-mappings' style='display:inline'>"
+                        f"<form method='post' action='/signal-mappings'>"
                         f"<input type='hidden' name='action' value='revoke'/>"
                         f"<input type='hidden' name='mapping_id' value='{row['id']}'/>"
                         f"<input type='hidden' name='reviewer' value='web_ui'/>"
-                        f"<button type='submit' onclick='return confirm(\"Revoke this mapping?\")' style='padding:4px 8px;background:#dc3545;color:white;border:0;border-radius:4px;cursor:pointer;font-size:12px'>Revoke</button>"
+                        f"<button type='submit' onclick='return confirm(\"Revoke this mapping?\")' class='danger sm'>Revoke</button>"
                         f"</form>"
                         "</td>"
                     )
@@ -3852,9 +3918,9 @@ filterInput.addEventListener('input', updateFilter);
                 body.append("<p><i>No physical signal mappings recorded yet.</i></p>")
         except Exception as e:
             logger.error(f"Web dashboard: Error querying signal mappings: {e}")
-            body.append(f"<p style='color:red'>Error querying signal mappings: {e}</p>")
+            body.append(f"<p class='alert error'>Error querying signal mappings: {e}</p>")
             import traceback
-            body.append(f"<pre style='font-size:11px;background:#f7f9fc;padding:8px'>{traceback.format_exc()}</pre>")
+            body.append(f"<pre>{traceback.format_exc()}</pre>")
         
         return render_page("Signal Mappings - NR RailHub", body, active="signal-mappings")
 
@@ -3986,9 +4052,9 @@ filterInput.addEventListener('input', updateFilter);
                 
                 # Save config
                 if save_yaml_config(config):
-                    body.append("<p style='color:green;font-weight:600'>✓ Settings saved to config file. Restart application to apply.</p>")
+                    body.append("<p class='alert success'>✓ Settings saved to config file. Restart application to apply.</p>")
                 else:
-                    body.append("<p style='color:red;font-weight:600'>✗ Error saving config file.</p>")
+                    body.append("<p class='alert error'>✗ Error saving config file.</p>")
             
             elif action == "purge":
                 # Manual purge now
@@ -4011,11 +4077,11 @@ filterInput.addEventListener('input', updateFilter);
                         deleted_vstp = _purge_vstp_schedules(conn, cutoff_ms, batch_size)
                     
                     body.append(
-                        f"<p style='color:green;font-weight:600'>✓ Purge completed: "
+                        f"<p class='alert success'>✓ Purge completed: "
                         f"deleted {deleted_trust} trust_messages, {deleted_vstp} vstp_schedules</p>"
                     )
                 except Exception as e:
-                    body.append(f"<p style='color:red;font-weight:600'>✗ Purge error: {e}</p>")
+                    body.append(f"<p class='alert error'>✗ Purge error: {e}</p>")
         
         # Load current config
         config = load_yaml_config()
@@ -4030,11 +4096,11 @@ filterInput.addEventListener('input', updateFilter);
         body.append("<p>Configure automatic data retention. Changes require application restart.</p>")
         body.append("<form method='post'>")
         body.append("<input type='hidden' name='action' value='save'>")
-        body.append("<table style='width:auto'>")
+        body.append("<table>")
         body.append("<tr><td><label for='retain_trust_days'>Retain TRUST messages (days):</label></td>")
-        body.append(f"<td><input type='number' name='retain_trust_days' id='retain_trust_days' value='{retain_trust_days}' placeholder='Leave empty to disable' style='width:150px'></td></tr>")
+        body.append(f"<td><input type='number' name='retain_trust_days' id='retain_trust_days' value='{retain_trust_days}' placeholder='Leave empty to disable'></td></tr>")
         body.append("<tr><td><label for='retain_vstp_days'>Retain VSTP schedules (days):</label></td>")
-        body.append(f"<td><input type='number' name='retain_vstp_days' id='retain_vstp_days' value='{retain_vstp_days}' placeholder='Leave empty to disable' style='width:150px'></td></tr>")
+        body.append(f"<td><input type='number' name='retain_vstp_days' id='retain_vstp_days' value='{retain_vstp_days}' placeholder='Leave empty to disable'></td></tr>")
         retain_cif_days = _retention_value(config, "retain_cif_days", "")
         body.append(f"<tr><td><label for='retain_cif_days'>Retain CIF schedules (days):</label></td><td><input type='number' name='retain_cif_days' id='retain_cif_days' value='{retain_cif_days}' placeholder='Leave empty to disable'></td></tr>")
         for key, label in HISTORY_RETENTION_FIELDS:
@@ -4043,12 +4109,12 @@ filterInput.addEventListener('input', updateFilter);
         max_rows = _retention_value(config, "retention_max_rows", 200000)
         body.append(f"<tr><td><label for='retention_max_rows'>Maximum rows per category:</label></td><td><input type='number' min='1' name='retention_max_rows' id='retention_max_rows' value='{max_rows}'></td></tr>")
         body.append("<tr><td><label for='retention_interval'>Retention check interval (seconds):</label></td>")
-        body.append(f"<td><input type='number' name='retention_interval' id='retention_interval' value='{retention_interval}' style='width:150px'></td></tr>")
+        body.append(f"<td><input type='number' name='retention_interval' id='retention_interval' value='{retention_interval}'></td></tr>")
         body.append("<tr><td><label for='retention_batch_size'>Retention batch size:</label></td>")
-        body.append(f"<td><input type='number' name='retention_batch_size' id='retention_batch_size' value='{retention_batch_size}' style='width:150px'></td></tr>")
+        body.append(f"<td><input type='number' name='retention_batch_size' id='retention_batch_size' value='{retention_batch_size}'></td></tr>")
         body.append("<tr><td><label for='save_raw_json'>Save raw JSON messages:</label></td>")
-        body.append(f"<td><input type='checkbox' name='save_raw_json' id='save_raw_json' {'checked' if save_raw_json else ''}> <span style='color:#666;font-size:0.9em'>(Disabling reduces database size but loses original message data)</span></td></tr>")
-        body.append("<tr><td colspan='2' style='padding-top:12px'><button type='submit' style='padding:10px 20px;background:#0b5cff;color:white;border:0;border-radius:6px;cursor:pointer'>Save Settings</button></td></tr>")
+        body.append(f"<td><input type='checkbox' name='save_raw_json' id='save_raw_json' {'checked' if save_raw_json else ''}> <span class='dim'>(Disabling reduces database size but loses original message data)</span></td></tr>")
+        body.append("<tr><td colspan='2'><button type='submit'>Save Settings</button></td></tr>")
         body.append("</table>")
         body.append("</form>")
         
@@ -4059,10 +4125,16 @@ filterInput.addEventListener('input', updateFilter);
         body.append(f"<input type='hidden' name='retain_trust_days' value='{retain_trust_days}'>")
         body.append(f"<input type='hidden' name='retain_vstp_days' value='{retain_vstp_days}'>")
         body.append(f"<input type='hidden' name='retention_batch_size' value='{retention_batch_size}'>")
-        body.append("<button type='submit' style='padding:10px 20px;background:#f59e0b;color:white;border:0;border-radius:6px;cursor:pointer'>Run Purge Now</button>")
+        body.append("<button type='submit' class='danger'>Run Purge Now</button>")
         body.append("</form>")
         
         return render_page("Settings - NR RailHub", body, active="config")
+
+    return app
+
+
+def start_web_dashboard(db_path: str, port: int, config_path: Optional[str] = None, log_queue: Optional["queue.Queue[str]"] = None) -> None:
+    app = create_app(db_path, config_path)
 
     # Configure werkzeug logging to suppress console output in interactive mode
     if log_queue is not None:

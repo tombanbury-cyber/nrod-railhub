@@ -1,5 +1,6 @@
-const API_BASE = window.location.origin;
-const WS_URL = `ws://${window.location.hostname}:${window.location.port}/ws`;
+// The page is served at <base>/static/ui.html; <base> is empty unless a proxy adds a subpath.
+const API_BASE = window.location.origin + window.location.pathname.replace(/\/static\/.*$/, '');
+const WS_URL = `${API_BASE.replace(/^http/, 'ws')}/ws`;
 const DEFAULT_LAYOUT_ID = 'demo';
 const STATE_REFRESH_MS = 5000;
 
