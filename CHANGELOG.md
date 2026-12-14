@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Trains running across midnight are matched against the schedule of their TRUST activation day (the day of month in `train_id`) rather than the observation date
   - VSTP schedules persisted in `vstp_schedules` are reloaded per headcode after a restart, VSTP `schedule_days_runs` is now honoured, re-sent schedules replace the old copy, and VSTP deletes / body-less cancellations remove the schedule from memory and the database
 
+### Changed
+- **Redesigned web dashboard and visualisation app** in the shadcn/ui style
+  - Sidebar navigation, cards, tabs, light and dark themes, and phone layouts; Home now shows record counts
+  - Shared theme in `web/static/theme.css`; no new dependencies or build step
+  - Stats charts now refresh every 30 seconds as intended instead of failing after the first draw
+  - URL values are now HTML-escaped in the navigation filter, Home and train detail headings, and Signal Mappings filters
+
 ### Added
 - **Optional PostgreSQL database provider** alongside the default SQLite backend
   - New `db_provider` / `db_url` config keys and `--db-provider` / `--db-url` CLI options (CLI overrides YAML)
