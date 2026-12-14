@@ -45,6 +45,15 @@
 }
 .navlink:hover, .navlink.active { background: color-mix(in oklab, var(--foreground) 7%, transparent); }
 .navlink.active { font-weight: 500; }
+.nav-badge {
+  margin-left: auto;
+  padding: 0 0.375rem;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+}
 
 .topbar {
   position: sticky;

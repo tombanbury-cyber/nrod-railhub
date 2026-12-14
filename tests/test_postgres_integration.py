@@ -343,7 +343,7 @@ def test_web_dashboard_pages_render_against_postgres(pg_url):
 
     client = _web_client(pg_url)
     routes = [
-        "/", "/?area=EK&hc=2C90", "/interesting", "/train?area=EK&hc=2C90", "/events", "/signals",
+        "/", "/?area=EK&hc=2C90", "/interesting", "/railtours", "/railtours?q=steam", "/train?area=EK&hc=2C90", "/events", "/signals",
         "/raw-events", "/trust", "/trust?headcode=2C90", "/vstp", "/cif", "/cif?headcode=2c90", "/tocs",
         "/toc-td-areas", "/stats", "/api/stats/messages-per-second", "/api/stats/records-per-minute",
         "/signal-mappings", "/signal-mappings?from_berth=01*", "/signal-mappings?from_station=FAV&to_station=RAM",
