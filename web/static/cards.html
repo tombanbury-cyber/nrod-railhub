@@ -4,65 +4,70 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>NROD RailHub - Corridor Cards</title>
+<link rel="stylesheet" href="static/theme.css">
+<script src="static/theme.js"></script>
 <style>
-  body{font-family:'Segoe UI',Tahoma,sans-serif;background:#1a1a1a;color:#e0e0e0;margin:0;padding:20px}
-  h1,h2{color:#4CAF50;margin:0 0 10px}
-  .wrap{max-width:1200px;margin:0 auto}
-  .panel{background:#2a2a2a;border-radius:6px;padding:15px;margin-bottom:20px}
-  label{margin-right:12px}
-  input[type=text]{background:#111;color:#e0e0e0;border:1px solid #555;padding:6px;border-radius:3px}
-  button{background:#4CAF50;color:#fff;border:0;padding:6px 12px;border-radius:3px;cursor:pointer;margin:2px}
-  button.danger{background:#c0392b}
-  .muted{color:#999;font-size:.85em}
-  .seq{display:flex;flex-wrap:wrap;align-items:flex-end;gap:4px;margin:10px 0}
-  .station{font-size:.8em;color:#9ec9ff;margin:6px 0 2px;width:100%}
-  .berth{min-width:64px;text-align:center;border:2px solid #4CAF50;border-radius:4px;padding:4px;background:#222}
+  .wrap{max-width:75rem;margin:0 auto;padding:1.5rem}
+  .page-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:.75rem}
+  .panel{margin:1.25rem 0}
+  .panel h2{font-size:1.125rem;margin-bottom:.5rem}
+  .muted{color:var(--muted-foreground);font-size:.8125rem}
+  .row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:.75rem;margin:1rem 0}
+  .row label{display:grid;gap:.375rem;font-weight:500}
+  .row label:has(>input[type=checkbox]){display:flex;align-items:center;gap:.5rem}
+  .seq{display:flex;flex-wrap:wrap;align-items:flex-end;gap:.375rem;margin:.75rem 0}
+  .station{font-size:.8125rem;font-weight:500;margin:.5rem 0 .125rem;width:100%}
+  .berth{min-width:4rem;text-align:center;border:2px solid #4CAF50;border-radius:calc(var(--radius) - 4px);padding:.25rem;background:var(--background)}
   .berth.inferred{border-style:dashed;border-color:#e6a23c}
-  .berth.occupied{background:#7a1f1f;border-color:#ff6b6b}
-  .berth .hc{font-weight:bold;color:#fff}
-  .berth .id{font-size:.75em;color:#aaa}
-  .sig{font-size:.75em;color:#e6a23c;align-self:center}
-  .cand{border:1px solid #444;border-radius:4px;padding:8px;margin:8px 0}
-  .tag{display:inline-block;padding:0 6px;border-radius:8px;font-size:.75em;margin-left:6px}
-  .tag.observed{background:#1e5e2c}.tag.inferred{background:#8a5a00}
-  .err{color:#ff8a80}
+  .berth.occupied{background:#FFC107;border-color:#F57C00;color:#222}
+  .berth .hc{font-weight:700}
+  .berth .id{font:.75rem var(--font-mono);opacity:.8}
+  .berth button{height:1.5rem;padding:0 .375rem;margin:.125rem;font-size:.6875rem}
+  .sig{font-size:.75rem;color:var(--warning);align-self:center}
+  .cand{border:1px solid var(--border);border-radius:var(--radius);padding:.75rem;margin:.75rem 0}
+  .cand .badge{margin-left:.5rem}
+  .err{color:var(--destructive)}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>Corridor Cards</h1>
+  <div class="page-head">
+    <h1>Corridor cards</h1>
+    <button type="button" class="ghost" data-theme-toggle>Toggle theme</button>
+  </div>
   <p class="muted">Each card follows a saved, ordered berth sequence. Solid borders are observed in TD data;
   dashed amber borders are inferred and not directly observed.</p>
 
   <div id="cards-msg" class="muted"></div>
   <div id="cards"></div>
 
-  <div class="panel">
+  <div class="panel card">
     <h2 id="form-title">New card</h2>
-    <div>
+    <div class="row">
       <label>Name <input type="text" id="name"></label>
       <label>From station <input type="text" id="from" placeholder="name, CRS or STANOX"></label>
       <label>To station <input type="text" id="to" placeholder="name, CRS or STANOX"></label>
-      <button id="suggest">Find candidate sequences</button>
+      <button id="suggest" class="outline">Find candidate sequences</button>
     </div>
     <div id="notes" class="muted"></div>
-    <div>
-      <label>Or import from a train: TD area <input type="text" id="imp-area" size="3">
-      headcode <input type="text" id="imp-hc" size="5"></label>
-      <button id="import">Import observed chain</button>
-      <label>Add berth <input type="text" id="add-berth" size="6"> in area <input type="text" id="add-area" size="3"></label>
-      <button id="add">Add (marked inferred)</button>
+    <div class="row">
+      <label>Or import from a train: TD area <input type="text" id="imp-area" size="3"></label>
+      <label>Headcode <input type="text" id="imp-hc" size="5"></label>
+      <button id="import" class="outline">Import observed chain</button>
+      <label>Add berth <input type="text" id="add-berth" size="6"></label>
+      <label>In area <input type="text" id="add-area" size="3"></label>
+      <button id="add" class="outline">Add (marked inferred)</button>
     </div>
     <div id="editor"></div>
     <div id="candidates"></div>
-    <div>
+    <div class="row">
       <label><input type="checkbox" id="o-stations" checked> Stations</label>
       <label><input type="checkbox" id="o-berth_labels" checked> Berth labels</label>
       <label><input type="checkbox" id="o-occupancy" checked> Occupancy</label>
       <label><input type="checkbox" id="o-signals"> Signals (reviewed mappings only; no live aspect)</label>
     </div>
     <button id="save" disabled>Save card</button>
-    <button id="cancel" style="display:none">Cancel edit</button>
+    <button id="cancel" class="outline" style="display:none">Cancel edit</button>
     <span id="msg" class="err"></span>
   </div>
 </div>
@@ -119,18 +124,18 @@ async function refreshCards() {
     seen.add(card.id);
     let panel = document.getElementById('card-' + card.id);
     if (!panel) {
-      panel = el('div', 'panel'); panel.id = 'card-' + card.id;
+      panel = el('div', 'panel card'); panel.id = 'card-' + card.id;
       const h = el('h2', null, card.name); panel.appendChild(h);
       panel.appendChild(el('div', 'muted meta'));
       panel.appendChild(el('div', 'seq body'));
-      const edit = el('button', null, 'Edit'); edit.onclick = () => startEdit(card);
-      const del = el('button', 'danger', 'Delete');
+      const edit = el('button', 'outline sm', 'Edit'); edit.onclick = () => startEdit(card);
+      const del = el('button', 'danger sm', 'Delete');
       del.onclick = async () => {
         if (!confirm('Delete card?')) return;
         try { await api('/api/cards/' + encodeURIComponent(card.id), {method: 'DELETE'}); panel.remove(); }
         catch (e) { document.getElementById('msg').textContent = e.message; }
       };
-      panel.appendChild(edit); panel.appendChild(del);
+      panel.append(edit, ' ', del);
       host.appendChild(panel);
     }
     try {
@@ -159,7 +164,7 @@ function renderCandidates() {
     const lbl = el('label', null, ' ' + c.method + ' · area ' + c.td_area + ' · ' + c.sequence.length + ' berths · confidence ' + c.confidence);
     lbl.prepend(radio); box.appendChild(lbl);
     const inf = c.sequence.filter(i => i.provenance === 'inferred').length;
-    box.appendChild(el('span', 'tag ' + (inf ? 'inferred' : 'observed'), inf ? inf + ' inferred' : 'all observed'));
+    box.appendChild(el('span', 'badge ' + (inf ? 'probable' : 'confirmed'), inf ? inf + ' inferred' : 'all observed'));
     const seq = el('div', 'seq'); renderSequence(seq, c.sequence, {stations: true, berth_labels: true}, []); box.appendChild(seq);
     host.appendChild(box);
   });
@@ -183,7 +188,7 @@ function renderEditor() {
   const seq = el('div', 'seq');
   chosen.sequence.forEach((it, i) => {
     const box = berthBox(it, {berth_labels: true}, []);
-    const mk = (t, fn) => { const b = el('button', null, t); b.onclick = fn; box.appendChild(b); };
+    const mk = (t, fn) => { const b = el('button', 'outline', t); b.onclick = fn; box.appendChild(b); };
     mk('◀', () => { if (i > 0) { [chosen.sequence[i-1], chosen.sequence[i]] = [chosen.sequence[i], chosen.sequence[i-1]]; markManual(); } });
     mk('▶', () => { if (i < chosen.sequence.length - 1) { [chosen.sequence[i+1], chosen.sequence[i]] = [chosen.sequence[i], chosen.sequence[i+1]]; markManual(); } });
     mk('✕', () => { chosen.sequence.splice(i, 1); markManual(); });

@@ -698,20 +698,20 @@ def render_corridor_form(from_text: str, to_text: str, direction: str, date: str
     )
     sel = lambda v: " selected" if direction == v else ""
     return (
-        "<div style='background:#f7f9fc;padding:12px;border-radius:6px;margin:12px 0'>"
-        "<h3 style='margin-top:0'>Corridor explorer: trains, berths and signals between two stations</h3>"
-        "<form method='get' action='/signal-mappings' style='display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end'>"
+        "<div class='card'>"
+        "<h3>Corridor explorer: trains, berths and signals between two stations</h3>"
+        "<form method='get' action='/signal-mappings' class='form-inline'>"
         f"<label>From station<br><input name='from_station' list='corridor-stations' value='{_e(from_text)}' "
-        "placeholder='e.g. Faversham or FAV' style='padding:6px'></label>"
+        "placeholder='e.g. Faversham or FAV'></label>"
         f"<label>To station<br><input name='to_station' list='corridor-stations' value='{_e(to_text)}' "
-        "placeholder='e.g. Ramsgate or RAM' style='padding:6px'></label>"
-        "<label>Direction<br><select name='direction' style='padding:6px'>"
+        "placeholder='e.g. Ramsgate or RAM'></label>"
+        "<label>Direction<br><select name='direction'>"
         f"<option value='both'{sel('both')}>Both</option>"
         f"<option value='up'{sel('up')}>Up</option><option value='down'{sel('down')}>Down</option>"
         f"<option value='a_to_b'{sel('a_to_b')}>From \u2192 To</option>"
         f"<option value='b_to_a'{sel('b_to_a')}>To \u2192 From</option></select></label>"
-        f"<label>Timetable date<br><input name='date' value='{_e(date)}' placeholder='YYYY-MM-DD' size='11' style='padding:6px'></label>"
-        "<button type='submit' style='padding:7px 14px;background:#0b5cff;color:white;border:0;border-radius:6px'>Show corridor</button>"
+        f"<label>Timetable date<br><input name='date' value='{_e(date)}' placeholder='YYYY-MM-DD' size='11'></label>"
+        "<button type='submit'>Show corridor</button>"
         "</form>"
         f"<datalist id='corridor-stations'>{opts}</datalist>"
         "</div>"
@@ -724,7 +724,7 @@ def render_corridor_html(result: dict, direction: str = "both") -> str:
     date = result.get("date") or ""
     if result["problems"]:
         for p in result["problems"]:
-            parts.append(f"<p style='color:#b45309'><b>{_e(p)}</b></p>")
+            parts.append(f"<p class='alert warning'><b>{_e(p)}</b></p>")
         for side, cands in result["ambiguous"].items():
             label = "From" if side == "a" else "To"
             parts.append(f"<p>{label} station candidates:</p>" + _station_choice_links(
@@ -744,15 +744,14 @@ def render_corridor_html(result: dict, direction: str = "both") -> str:
         "direction.</p>"
     )
     if result["gaps"]:
-        parts.append("<div style='background:#fff7ed;border-left:4px solid #f59e0b;padding:8px 12px;margin:8px 0'>"
+        parts.append("<div class='alert warning'>"
                      "<b>Insufficient evidence / gaps</b><ul>"
                      + "".join(f"<li>{_e(g)}</li>" for g in result["gaps"]) + "</ul></div>")
 
     if result["locations"]:
         parts.append("<h4>Locations between the stations (CIF order, timetable only)</h4><p>")
-        endpoint_style = " style='background:#dbeafe'"
         parts.append(" \u2192 ".join(
-            "<span class='pill'" + (endpoint_style if l["is_endpoint"] else "") + ">"
+            f"<span class='pill{' active' if l['is_endpoint'] else ''}'>"
             f"{_station_label(l)} <span class='dim'>\u00d7{l['schedule_count']}</span></span>"
             for l in result["locations"]
         ))
@@ -773,7 +772,7 @@ def render_corridor_html(result: dict, direction: str = "both") -> str:
         wanted = list(result["views"])
     for key in wanted:
         view = result["views"][key]
-        parts.append(f"<h3 style='margin-top:24px'>{_e(view['label'])}</h3>")
+        parts.append(f"<h3>{_e(view['label'])}</h3>")
         parts.append(_render_trains(view["trains"]))
         parts.append(_render_movements(view["movements"], "Observed berth movements (TD)"))
     if result.get("unassigned_movements"):
@@ -793,7 +792,7 @@ def render_corridor_html(result: dict, direction: str = "both") -> str:
                          + "</td></tr>"
                          for t in result["unscheduled_live"][:100]) + "</table>")
     if result["topology"]:
-        parts.append("<h4>Reconstructed topology links (hypotheses)</h4><table style='font-size:13px'>"
+        parts.append("<h4>Reconstructed topology links (hypotheses)</h4><table>"
                      "<tr><th>From</th><th>Relationship</th><th>To</th><th>Status</th><th>Confidence</th>"
                      "<th>Source</th></tr>" + "".join(
                          f"<tr><td class='mono'>{_e(t['from_node_id'])}</td><td>{_e(t['relationship'])}</td>"
@@ -824,7 +823,7 @@ def _render_trains(trains: List[dict]) -> str:
             f"<td>{_e(t['time_b'] or '')} <span class='dim'>{_e(t['kind_b'] or '')}</span></td>"
             f"<td>{live}</td></tr>"
         )
-    return ("<h4>Scheduled trains (CIF) and live TD position</h4><table style='font-size:13px'>"
+    return ("<h4>Scheduled trains (CIF) and live TD position</h4><table>"
             "<tr><th>Headcode</th><th>UID</th><th>TOC</th><th>Schedule</th><th>At From</th>"
             "<th>At To</th><th>Live / last berth</th></tr>" + "".join(rows) + "</table>")
 
@@ -848,7 +847,7 @@ def _render_movements(movements: List[dict], title: str) -> str:
             f"<td>{_e(', '.join(m['headcodes']))}<br><span class='dim'>{_e(m['direction_basis'])}</span></td>"
             f"<td>{sigs}</td></tr>"
         )
-    return (f"<h4>{_e(title)}</h4><table style='font-size:13px'>"
+    return (f"<h4>{_e(title)}</h4><table>"
             "<tr><th>Area</th><th>From berth</th><th>To berth</th><th>Stations (SMART)</th><th>Count</th>"
             "<th>Last seen</th><th>Headcodes / direction basis</th><th>Signals</th></tr>"
             + "".join(rows) + "</table>")

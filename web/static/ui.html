@@ -5,12 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>NROD RailHub - Schematic Visualization PoC</title>
     <link rel="stylesheet" href="ui.css" />
+    <script src="theme.js"></script>
 </head>
 <body>
     <div class="container noselect">
-        <h1>🚂 NROD RailHub - Schematic Visualization PoC</h1>
+        <div class="page-head">
+            <div>
+                <h1>Live schematic</h1>
+                <span class="hint">NROD RailHub</span>
+            </div>
+            <button type="button" class="ghost" data-theme-toggle>Toggle theme</button>
+        </div>
         
-        <div class="status noselect">
+        <div class="status card noselect">
 
             <div>
                 <div>
@@ -27,12 +34,12 @@
             <div>
 
                 <div class="zoom-controls" role="group" aria-label="Schematic zoom">
-                    <button type="button" id="zoomOut" aria-label="Zoom out">&minus;</button>
+                    <button type="button" class="outline sm" id="zoomOut" aria-label="Zoom out">&minus;</button>
                     <span id="zoomLevel" aria-live="polite">100%</span>
-                    <button type="button" id="zoomIn" aria-label="Zoom in">+</button>
-                    <button type="button" id="zoomFit">Fit all</button>
-                    <button type="button" id="zoomReset">Reset view</button>
-                    <span style="font-size:12px;color:#aaa">Scroll to pan &middot; Ctrl/&#8984; + scroll or pinch to zoom &middot; drag to pan</span>
+                    <button type="button" class="outline sm" id="zoomIn" aria-label="Zoom in">+</button>
+                    <button type="button" class="outline sm" id="zoomFit">Fit all</button>
+                    <button type="button" class="outline sm" id="zoomReset">Reset view</button>
+                    <span class="hint">Scroll to pan &middot; Ctrl/&#8984; + scroll or pinch to zoom &middot; drag to pan</span>
                 </div>
 
 
@@ -63,7 +70,7 @@
         
 
         
-        <div class="event-log">
+        <div class="event-log card">
             <h3>Event Log</h3>
             <div id="eventLog"></div>
         </div>

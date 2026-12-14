@@ -446,7 +446,8 @@ def test_admin_page_lists_layouts(monkeypatch):
         assert list_js.status_code == 200
         assert "deleteLayout" in list_js.text
         assert "function openImportDialog" in client.get("/static/admin-common.js").text
-        assert ":root{--fg" in "".join(client.get("/static/admin.css").text.split())
+        assert '@import url("theme.css");' in client.get("/static/admin.css").text
+        assert "--background:" in client.get("/static/theme.css").text
         # Editors moved off the landing page
         assert "Berth editor" not in page
         assert "Signal editor" not in page
@@ -1119,11 +1120,12 @@ def test_layout_editor_js_supports_new_object_kinds(monkeypatch):
     editor_css = (Path(app_module.STATIC_PATH) / "admin.css").read_text(encoding="utf-8")
     display_css = (Path(app_module.STATIC_PATH) / "ui.css").read_text(encoding="utf-8")
     display_js = (Path(app_module.STATIC_PATH) / "ui.js").read_text(encoding="utf-8")
-    assert "body[data-mode]" in editor_css
-    assert "background: #363636;" in editor_css and "background: #2a2a2a;" in editor_css
+    # Editor and live schematic share one theme, including the canvas colour.
+    for themed_css in (editor_css, display_css):
+        assert '@import url("theme.css");' in themed_css
+        assert "background: var(--canvas);" in themed_css
     assert ".layout-canvas .berth-shape" in editor_css
     assert "fill: #4CAF50;" in editor_css and "stroke: #2E7D32;" in editor_css
-    assert "#363636" in display_css and "#2a2a2a" in display_css
     assert "berthFill: '#4CAF50'" in display_js and "berthStroke: '#2E7D32'" in display_js
 
 

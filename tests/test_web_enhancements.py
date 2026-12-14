@@ -399,3 +399,21 @@ def test_td_decode_lab_shows_bit_and_berth_views():
     finally:
         if os.path.exists(db_path):
             os.unlink(db_path)
+
+
+def test_shared_shell_serves_assets_and_escapes_query(tmp_path):
+    """Every page uses the shared theme, and URL values cannot inject markup."""
+    from nrod_railhub.web import create_app
+
+    client = create_app(str(tmp_path / "rail.db")).test_client()
+    page = client.get("/events", headers={"X-Forwarded-Prefix": "/rail"}).get_data(as_text=True)
+    for asset in ("theme.css", "dashboard.css", "theme.js"):
+        assert f"/rail/static/{asset}" in page
+        assert client.get(f"/static/{asset}").status_code == 200
+    assert "class='navlink active' aria-current='page'" in page
+
+    payload = "'><script>alert(1)</script>"
+    filters = ("area", "hc", "address", "from_berth", "to_berth", "min_score", "min_obs")
+    for path in ("/", "/train", "/signal-mappings"):
+        text = client.get(path, query_string=dict.fromkeys(filters, payload)).get_data(as_text=True)
+        assert "<script>alert(1)</script>" not in text

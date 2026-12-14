@@ -260,6 +260,11 @@ When `--web-port` is set, open `http://localhost: PORT` in your browser:
 - **RTT** - Search Realtime Trains services at a CRS or TIPLOC location by time, showing headcodes, UIDs and live times
 - **Mapper** - Configure and rebuild berth-signal correlation mappings
 
+The dashboard and the visualisation app share a shadcn/ui-style theme in
+`web/static/theme.css`. Edit the colour tokens at the top of that file to re-theme both.
+Both follow your system's light or dark setting until you use the theme toggle.
+There is no frontend build step.
+
 Headcode-pattern clues are not presented as confirmed operations.
 
 RTT lookups are optional and made on demand. Add `rtt_token: "your-access-token"`
@@ -455,7 +460,6 @@ The mapper processes TD events in real-time to build statistical correlations be
 Contributions welcome! Areas needing help: 
 
 - [ ] Automated tests (pytest)
-- [ ] Web dashboard styling (CSS framework)
 - [ ] Additional reference data sources (e.g. BPLAN)
 - [ ] Performance optimization for large databases
 - [ ] Docker container
