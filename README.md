@@ -279,6 +279,26 @@ recorded TRUST state and can include multiple services with the same headcode.
 The dashboard listens on all interfaces and does not provide authentication;
 restrict access to trusted users, who could otherwise use your RTT allowance.
 
+### Railtours and Heritage Events
+
+The **Railtours** page (`/railtours`) lists upcoming events from [UK Railtours](https://www.ukrailtours.com/),
+[RailAdvent](https://www.railadvent.co.uk/) and [Belmond](https://www.belmond.com/en/trains/europe/uk).
+The main process checks them every 6 hours and raises an alert when an event is added, cancelled or
+moved to another date, and again 7 days before it runs.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `events_check_hours` | `6` | Hours between checks (minimum 1; `0` disables) |
+| `events_alert_days` | `7` | Alert this many days before an event |
+| `events_ntfy_url` | none | Also push alerts to an [ntfy](https://ntfy.sh) topic, e.g. `https://ntfy.sh/your-topic` |
+
+- The first check of each site records what is already listed without calling it new.
+- RailAdvent tours beyond the current month are read from individual tour pages, 60 per check, so the
+  first full list takes a day or two to build. Empty stock and light engine movements are left out.
+- Belmond journeys show no departure dates because the pages that may be read automatically do not
+  include them. Dated British Pullman and Britannic Explorer runs appear under RailAdvent.
+- If a site changes its layout, the page shows an error for that source and keeps the last known events.
+
 ### Schedule Filtering and Sorting
 
 Both VSTP and CIF schedule pages support:

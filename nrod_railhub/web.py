@@ -15,7 +15,7 @@ import json
 import yaml
 import logging
 import queue
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 from urllib.parse import urlencode
 
@@ -30,6 +30,7 @@ from .db_backend import DB_ERRORS, connect, is_postgres_target
 from .logging_config import get_logger
 from .interesting import classify_interesting_train, format_location
 from .rtt import RTTError, lookup_location
+from .rail_events import LONDON, SOURCES, alert_label, describe_when
 
 logger = get_logger("web")
 
@@ -45,6 +46,7 @@ HISTORY_RETENTION_FIELDS = (
 _ICONS = {
     'train-front': '<path d="M8 3.1V7a4 4 0 0 0 8 0V3.1"/><path d="m9 15-1-1"/><path d="m15 15 1-1"/><path d="M9 19c-2.8 0-5-2.2-5-5v-4a8 8 0 0 1 16 0v4c0 2.8-2.2 5-5 5Z"/><path d="m8 19-2 3"/><path d="m16 19 2 3"/>',
     'sparkles': '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
+    'ticket': '<path d="M2 9a3 3 0 0 1 0 6v2a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-2a3 3 0 0 1 0-6V7a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M13 5v2"/><path d="M13 17v2"/><path d="M13 11v2"/>',
     'activity': '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/>',
     'file-json': '<path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 12a1 1 0 0 0-1 1v1a1 1 0 0 1-1 1 1 1 0 0 1 1 1v1a1 1 0 0 0 1 1"/><path d="M14 18a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1 1 1 0 0 1-1-1v-1a1 1 0 0 0-1-1"/>',
     'radio-tower': '<path d="M4.9 16.1C1 12.2 1 5.8 4.9 1.9"/><path d="M7.8 4.7a6.14 6.14 0 0 0-.8 7.5"/><circle cx="12" cy="9" r="2"/><path d="M16.2 4.8c2 2 2.26 5.11.8 7.47"/><path d="M19.1 1.9a9.96 9.96 0 0 1 0 14.1"/><path d="M9.5 18h5"/><path d="m8 22 4-11 4 11"/>',
@@ -67,6 +69,7 @@ _NAV_GROUPS = (
     ("Live", (
         ("home", "/", "Home", "train-front"),
         ("interesting", "/interesting", "Interesting", "sparkles"),
+        ("railtours", "/railtours", "Railtours", "ticket"),
         ("events", "/events", "Events", "activity"),
         ("raw", "/raw-events", "Raw Events", "file-json"),
         ("signals", "/signals", "Signals", "radio-tower"),
@@ -226,6 +229,14 @@ def create_app(db_path: str, config_path: Optional[str] = None) -> Flask:
             f"<small class='dim'>{details}<br>Evidence: {html.escape(evidence)}</small>"
         )
 
+    def recent_railtour_alerts() -> int:
+        since = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            return int(q("SELECT COUNT(*) AS n FROM rail_event_alerts WHERE created_utc >= ?", (since,))[0]["n"])
+        except DB_ERRORS as exc:
+            logger.warning("Could not count railtour alerts: %s", exc)
+            return 0
+
     # Shared UI parts
     def nav_html(active: str = "") -> str:
         area = html.escape(request.args.get("area", "").strip())
@@ -235,7 +246,12 @@ def create_app(db_path: str, config_path: Optional[str] = None) -> Flask:
             links.append(f"<div class='nav-label'>{group}</div>")
             for key, href, label, icon in items:
                 state = f" active'{_CURRENT}" if key == active else "'"
-                links.append(f"<a href='{href}' class='navlink{state}>{_icon(icon)}{label}</a>")
+                badge = ""
+                if key == "railtours":
+                    recent = recent_railtour_alerts()
+                    if recent:
+                        badge = f"<span class='nav-badge' title='Alerts in the last 24 hours'>{recent}</span>"
+                links.append(f"<a href='{href}' class='navlink{state}>{_icon(icon)}{label}{badge}</a>")
         # quick filter form posts as GET to home
         return (
             "<nav class='sidebar' id='sidebar' aria-label='Main'>"
@@ -630,6 +646,98 @@ filterInput.addEventListener('input', updateFilter);
             body.append("<p><i>No interesting trains identified right now.</i></p>")
 
         return render_page("Interesting Trains - NR RailHub", body, active="interesting")
+
+    @app.get("/railtours")
+    def railtours():
+        source = request.args.get("source", "").strip()
+        search = request.args.get("q", "").strip()
+        today = datetime.now(LONDON).date().isoformat()
+        week_ago = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def source_label(key: str) -> str:
+            return html.escape(SOURCES[key][0] if key in SOURCES else key)
+
+        def event_link(row) -> str:
+            title = html.escape(row["title"])
+            if not row["url"].startswith(("https://", "http://")):
+                return title
+            return f"<a href='{html.escape(row['url'])}' target='_blank' rel='noopener noreferrer'>{title}</a>"
+
+        body = ["<h2>Railtours and heritage events</h2>",
+                "<p class='dim'>Collected from UK Railtours, RailAdvent and Belmond. "
+                "Tours change at short notice, so check with the operator before travelling.</p>"]
+
+        status = {row["source"]: row for row in q("SELECT source, checked_utc, ok_utc, error FROM rail_event_sources")}
+        if not status:
+            body.append("<p class='alert warning'>No websites have been checked yet. Checks run in the main "
+                        "nrod_railhub process, shortly after it starts.</p>")
+        for key, row in status.items():
+            if row["error"]:
+                last_ok = row["ok_utc"][:16].replace("T", " ") + " UTC" if row["ok_utc"] else "never"
+                body.append(f"<p class='alert error'><b>{source_label(key)} could not be read:</b> "
+                            f"{html.escape(row['error'])}. Last successful check: {html.escape(last_ok)}.</p>")
+
+        alerts = q("""
+            SELECT a.created_utc, a.kind, a.source, e.title, e.url, e.start_date, e.start_time, e.location
+            FROM rail_event_alerts a
+            JOIN rail_events e ON e.source = a.source AND e.event_key = a.event_key
+            WHERE a.created_utc >= ? AND (e.start_date = '' OR e.start_date >= ?)
+            ORDER BY CASE WHEN a.kind = 'upcoming' THEN 1 ELSE 0 END, e.start_date, e.title LIMIT 100
+        """, (week_ago, today))
+        body.append("<h3>Alerts from the last 7 days</h3>")
+        if alerts:
+            body.append("<table><tr><th>Alert</th><th>Event</th><th>Date</th><th>Where</th><th>Raised (UTC)</th></tr>")
+            for row in alerts:
+                body.append(
+                    f"<tr><td style='white-space:nowrap'><b>{html.escape(alert_label(row['kind']))}</b></td><td>{event_link(row)}</td>"
+                    f"<td>{html.escape(describe_when(row['start_date'], row['start_time']))}</td>"
+                    f"<td>{html.escape(row['location'])}</td>"
+                    f"<td class='dim'>{html.escape(row['created_utc'][:16].replace('T', ' '))}</td></tr>")
+            body.append("</table>")
+        else:
+            body.append("<p class='dim'>No alerts.</p>")
+
+        where = ["listed = 1", "(start_date = '' OR start_date >= ? OR end_date >= ?)"]
+        params: List[Any] = [today, today]
+        if source in SOURCES:
+            where.append("source = ?")
+            params.append(source)
+        if search:
+            where.append("(title LIKE ? OR location LIKE ? OR details LIKE ?)")
+            params += [f"%{search}%"] * 3
+        limit = 300
+        rows = q(f"""
+            SELECT source, title, url, start_date, start_time, location, details, cancelled
+            FROM rail_events WHERE {' AND '.join(where)}
+            ORDER BY CASE WHEN start_date = '' THEN 1 ELSE 0 END, start_date, start_time, title LIMIT {limit + 1}
+        """, tuple(params))
+
+        options = "".join(
+            f"<option value='{key}'{' selected' if key == source else ''}>{html.escape(label)}</option>"
+            for key, (label, _) in SOURCES.items())
+        body.append(
+            "<h3>Upcoming</h3><form method='get' action='/railtours'>"
+            f"<select name='source' aria-label='Source'><option value=''>All sources</option>{options}</select> "
+            f"<input name='q' placeholder='Name, place or loco' aria-label='Search' value='{html.escape(search)}'> "
+            "<button type='submit'>Filter</button></form>")
+        if rows:
+            body.append("<table><tr><th>Date</th><th>Event</th><th>Where</th><th>Details</th><th>Source</th></tr>")
+            for row in rows[:limit]:
+                flag = "<b>Cancelled</b> " if row["cancelled"] else ""
+                body.append(
+                    f"<tr><td>{html.escape(describe_when(row['start_date'], row['start_time']))}</td>"
+                    f"<td>{flag}{event_link(row)}</td><td>{html.escape(row['location'])}</td>"
+                    f"<td>{html.escape(row['details'])}</td><td class='dim'>{source_label(row['source'])}</td></tr>")
+            body.append("</table>")
+            if len(rows) > limit:
+                body.append(f"<p class='dim'>Showing the first {limit}. Filter to see later events.</p>")
+        else:
+            body.append("<p class='dim'>No matching events.</p>")
+        checked = [f"{source_label(key)} {html.escape(row['checked_utc'][:16].replace('T', ' '))}"
+                   for key, row in status.items()]
+        if checked:
+            body.append(f"<p class='dim'>Last checked (UTC): {'; '.join(checked)}</p>")
+        return render_page("Railtours - NR RailHub", body, active="railtours")
 
     @app.get("/train")
     def train():

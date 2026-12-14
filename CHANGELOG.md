@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - URL values are now HTML-escaped in the navigation filter, Home and train detail headings, and Signal Mappings filters
 
 ### Added
+- **Railtours page and alerts**: UK Railtours, RailAdvent and Belmond are checked every 6 hours
+  - Alerts for new, cancelled and re-dated events, and 7 days before each event; optional push through ntfy
+  - New `events_check_hours`, `events_alert_days` and `events_ntfy_url` settings
+  - Belmond publishes no departure dates on its readable pages; its dated runs come from RailAdvent
 - **Optional PostgreSQL database provider** alongside the default SQLite backend
   - New `db_provider` / `db_url` config keys and `--db-provider` / `--db-url` CLI options (CLI overrides YAML)
   - New `nrod_railhub/db_backend.py` provider boundary; `requirements-postgres.txt` optional extra

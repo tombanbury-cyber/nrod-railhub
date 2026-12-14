@@ -29,6 +29,7 @@ from .db_backend import (
 )
 from .listener import Listener
 from .web import start_web_dashboard
+from .rail_events import start_event_checker
 from .logging_config import setup_logger, get_logger
 
 logger = get_logger("cli")
@@ -401,6 +402,8 @@ def connect_and_run(args: argparse.Namespace) -> None:
             )
         t.start()
         logger.info(f"WEB: dashboard on http://0.0.0.0:{args.web_port} using {redact_target(db_path)}")
+    if db is not None:
+        start_event_checker(db, args.events_check_hours, args.events_alert_days, args.events_ntfy_url)
     conn.set_listener("", listener)
 
     def _connect() -> None:
@@ -640,6 +643,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--retention-max-rows", type=int, default=200000,
                    help="Maximum historical rows deleted per category per check (default: 200000)")
     
+    # Railtour and heritage events
+    p.add_argument("--events-check-hours", type=float, default=6,
+                   help="Hours between checks of the railtour websites (0 disables; default: 6)")
+    p.add_argument("--events-alert-days", type=int, default=7,
+                   help="Alert this many days before a railtour or heritage event (default: 7)")
+    p.add_argument("--events-ntfy-url", default=None, metavar="URL",
+                   help="Also push railtour alerts to this ntfy topic URL (e.g. https://ntfy.sh/your-topic)")
+
     # Raw JSON storage setting
     p.add_argument("--no-save-raw-json", dest="save_raw_json", action="store_false", default=True,
                    help="Disable saving raw JSON messages to database (enabled by default)")
@@ -686,6 +697,14 @@ def parse_args() -> argparse.Namespace:
         value = getattr(args, name)
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             p.error(f"{name} must be a positive integer")
+
+    hours = args.events_check_hours
+    if not isinstance(hours, (int, float)) or isinstance(hours, bool) or not (hours == 0 or hours >= 1):
+        p.error("events_check_hours must be 0 (disabled) or at least 1")
+    if not isinstance(args.events_alert_days, int) or isinstance(args.events_alert_days, bool) or args.events_alert_days < 0:
+        p.error("events_alert_days must be a non-negative integer")
+    if args.events_ntfy_url and not str(args.events_ntfy_url).startswith(("https://", "http://")):
+        p.error("events_ntfy_url must be an http(s) URL")
 
     # Validate required fields after config merge
     if not args.user:

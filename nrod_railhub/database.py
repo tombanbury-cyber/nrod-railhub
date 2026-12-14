@@ -83,6 +83,7 @@ class RailDB:
         self.ensure_sclass_correlation_schema()
         self.ensure_physical_signal_schema()
         self.ensure_topology_schema()
+        self.ensure_rail_events_schema()
         self._ensure_hex_byte_table()
         self._ensure_cif_fingerprint_column()
         self._ensure_td_operation_schema()
@@ -962,6 +963,155 @@ class RailDB:
             self._conn.close()
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # Railtour and heritage events (see rail_events.py)
+    # ------------------------------------------------------------------
+
+    _RAIL_EVENT_COLUMNS = ("title", "url", "start_date", "start_time", "end_date", "location",
+                           "details", "cancelled", "upcoming_alerted")
+
+    def ensure_rail_events_schema(self) -> None:
+        with self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS rail_events (
+                    source TEXT NOT NULL,
+                    event_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    start_date TEXT NOT NULL DEFAULT '',
+                    start_time TEXT NOT NULL DEFAULT '',
+                    end_date TEXT NOT NULL DEFAULT '',
+                    location TEXT NOT NULL DEFAULT '',
+                    details TEXT NOT NULL DEFAULT '',
+                    cancelled INTEGER NOT NULL DEFAULT 0,
+                    upcoming_alerted INTEGER NOT NULL DEFAULT 0,
+                    listed INTEGER NOT NULL DEFAULT 1,
+                    first_seen_utc TEXT NOT NULL,
+                    PRIMARY KEY (source, event_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_rail_events_start ON rail_events(start_date);
+
+                CREATE TABLE IF NOT EXISTS rail_event_alerts (
+                    id __PK__,
+                    created_utc TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    event_key TEXT NOT NULL,
+                    pushed INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_rail_event_alerts_created ON rail_event_alerts(created_utc);
+
+                CREATE TABLE IF NOT EXISTS rail_event_sources (
+                    source TEXT PRIMARY KEY,
+                    baseline_utc TEXT,
+                    checked_utc TEXT NOT NULL,
+                    ok_utc TEXT,
+                    error TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS rail_event_pages (
+                    source TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    modified TEXT NOT NULL,
+                    PRIMARY KEY (source, url)
+                );
+                """
+            )
+
+    def stored_rail_events(self, source: str) -> Dict[str, dict]:
+        columns = ("event_key", *self._RAIL_EVENT_COLUMNS, "listed")
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {', '.join(columns)} FROM rail_events WHERE source = ?", (source,)).fetchall()
+        return {row[0]: {"key": row[0], **dict(zip(columns[1:], row[1:]))} for row in rows}
+
+    def rail_event_pages(self, source: str) -> Dict[str, str]:
+        """Modified stamp of each individual event page already read."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT url, modified FROM rail_event_pages WHERE source = ?", (source,)).fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    def rail_event_baseline(self, source: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT baseline_utc FROM rail_event_sources WHERE source = ?", (source,)).fetchone()
+        return row[0] if row else None
+
+    def rail_event_last_checks(self) -> Dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT source, checked_utc FROM rail_event_sources").fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    def record_rail_event_failure(self, source: str, now: str, error: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO rail_event_sources(source, checked_utc, error) VALUES (?, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET checked_utc=excluded.checked_utc, error=excluded.error
+                """, (source, now, error))
+
+    def save_rail_events(self, source: str, now: str, rows: List[dict], alerts: List[Tuple[str, str]],
+                         withdrawn: List[str], pages: Dict[str, str]) -> None:
+        """Store one successful source check atomically. ``alerts`` holds (kind, event key)."""
+        columns = self._RAIL_EVENT_COLUMNS
+        updates = ", ".join(f"{column}=excluded.{column}" for column in columns)
+        with self._lock, self._conn:
+            for row in rows:
+                self._conn.execute(
+                    f"""
+                    INSERT INTO rail_events(source, event_key, first_seen_utc, {', '.join(columns)})
+                    VALUES (?, ?, ?, {', '.join('?' * len(columns))})
+                    ON CONFLICT(source, event_key) DO UPDATE SET {updates}, listed=1
+                    """, (source, row["key"], now, *(row[column] for column in columns)))
+            for key in withdrawn:
+                self._conn.execute(
+                    "UPDATE rail_events SET listed = 0 WHERE source = ? AND event_key = ?", (source, key))
+            for kind, key in alerts:
+                self._conn.execute(
+                    "INSERT INTO rail_event_alerts(created_utc, kind, source, event_key) VALUES (?, ?, ?, ?)",
+                    (now, kind, source, key))
+            for url, modified in pages.items():
+                self._conn.execute(
+                    """
+                    INSERT INTO rail_event_pages(source, url, modified) VALUES (?, ?, ?)
+                    ON CONFLICT(source, url) DO UPDATE SET modified=excluded.modified
+                    """, (source, url, modified))
+            self._conn.execute(
+                """
+                INSERT INTO rail_event_sources(source, baseline_utc, checked_utc, ok_utc) VALUES (?, ?, ?, ?)
+                ON CONFLICT(source) DO UPDATE SET
+                    baseline_utc=COALESCE(rail_event_sources.baseline_utc, excluded.baseline_utc),
+                    checked_utc=excluded.checked_utc, ok_utc=excluded.ok_utc, error=''
+                """, (source, now, now, now))
+
+    def pending_rail_event_alerts(self, since_utc: str) -> List[dict]:
+        columns = ("id", "kind", "source", "title", "location", "start_date", "start_time")
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT a.id, a.kind, a.source, e.title, e.location, e.start_date, e.start_time
+                FROM rail_event_alerts a
+                JOIN rail_events e ON e.source = a.source AND e.event_key = a.event_key
+                WHERE a.pushed = 0 AND a.created_utc >= ? ORDER BY a.id
+                """, (since_utc,)).fetchall()
+        return [dict(zip(columns, row)) for row in rows]
+
+    def mark_rail_event_alerts_pushed(self, alert_ids: List[int]) -> None:
+        with self._lock, self._conn:
+            for alert_id in alert_ids:
+                self._conn.execute("UPDATE rail_event_alerts SET pushed = 1 WHERE id = ?", (alert_id,))
+
+    def purge_rail_events(self, *, before_date: str, before_utc: str, pages_before: str) -> None:
+        """Drop finished events, old alerts and page stamps that are no longer looked up."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM rail_events WHERE start_date <> '' AND start_date < ? AND end_date < ?",
+                (before_date, before_date))
+            self._conn.execute("DELETE FROM rail_event_alerts WHERE created_utc < ?", (before_utc,))
+            self._conn.execute("DELETE FROM rail_event_pages WHERE modified < ?", (pages_before,))
 
     def insert_td_berth_event(self, ts_ms: int, ts_iso: str, area: str, headcode: str, msg_type: str, from_berth: str, to_berth: str, descr: str = "") -> None:
         """Insert a TD berth stepping event (C-Class: CA, CB, CC)."""
